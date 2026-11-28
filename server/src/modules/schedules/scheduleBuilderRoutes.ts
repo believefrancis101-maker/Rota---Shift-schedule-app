@@ -57,32 +57,28 @@ function getMondayOfCurrentWeek(): string {
 async function ensureManagerRole(
   teamId: string,
   userId: string,
-  tokenRole: string,
+  _tokenRole: string,
   deps: ScheduleBuilderRoutesDeps
-): Promise<{ allowed: boolean; role: string }> {
+): Promise<{ allowed: boolean; role?: string; dbUnavailable?: boolean }> {
   try {
     const dbRes = await deps.primaryPool.query<{ role: string; membership_status: string }>(
       `SELECT role, membership_status FROM team_memberships WHERE team_id = $1 AND user_id = $2 LIMIT 1`,
       [teamId, userId]
     );
-    if (dbRes.rows[0]) {
-      const r = dbRes.rows[0].role;
-      const active = dbRes.rows[0].membership_status !== 'REJECTED';
-      return { allowed: active && (r === 'OWNER' || r === 'MANAGER'), role: r };
+    const membership = dbRes.rows[0];
+    if (!membership) {
+      return { allowed: false };
     }
-  } catch { }
 
-  const scope = await deps.getMemberWorkplaceScope(teamId, userId);
-  if (scope.exists && scope.role) {
+    const role = membership.role;
+    const isActive = membership.membership_status === 'ACTIVE';
     return {
-      allowed: scope.role === 'OWNER' || scope.role === 'MANAGER',
-      role: scope.role,
+      allowed: isActive && (role === 'OWNER' || role === 'MANAGER'),
+      role,
     };
+  } catch {
+    return { allowed: false, dbUnavailable: true };
   }
-  return {
-    allowed: tokenRole === 'OWNER' || tokenRole === 'MANAGER',
-    role: tokenRole,
-  };
 }
 
 export function registerScheduleBuilderRoutes(
@@ -110,6 +106,10 @@ export function registerScheduleBuilderRoutes(
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
+      if (roleChk.dbUnavailable) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
+        return;
+      }
       if (!roleChk.allowed) {
         res.status(403).json({
           error: 'Only Organization Owners and Managers can access the Weekly Schedule Builder.',
@@ -469,6 +469,10 @@ export function registerScheduleBuilderRoutes(
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
+      if (roleChk.dbUnavailable) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
+        return;
+      }
       if (!roleChk.allowed) {
         res.status(403).json({ error: 'Only Organization Owners and Managers can edit staffing requirements.' });
         return;
@@ -607,6 +611,10 @@ export function registerScheduleBuilderRoutes(
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
+      if (roleChk.dbUnavailable) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
+        return;
+      }
       if (!roleChk.allowed) {
         res.status(403).json({ error: 'Only Organization Owners and Managers can publish schedules.' });
         return;
@@ -739,6 +747,10 @@ export function registerScheduleBuilderRoutes(
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
+      if (roleChk.dbUnavailable) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
+        return;
+      }
       if (!roleChk.allowed) {
         res.status(403).json({ error: 'Only Organization Owners and Managers can copy weekly schedules.' });
         return;
