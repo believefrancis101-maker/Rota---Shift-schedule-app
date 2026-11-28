@@ -1,0 +1,16 @@
+{
+  "name": "rota-workspace",
+  "version": "1.0.0",
+  "description": "Rota - Shift Scheduling Platform Workspace",
+  "private": true,
+  "scripts": {
+    "start": "npm --prefix app start",
+    "dev:app": "npm --prefix app start",
+    "dev": "npm --prefix server run dev",
+    "dev:server": "npm --prefix server run dev",
+    "test": "npm --prefix server test",
+    "test:server": "npm --prefix server test",
+    "seed": "npm --prefix server run seed",
+    "build": "npm --prefix server run build"
+  }
+}

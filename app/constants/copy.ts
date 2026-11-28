@@ -1,0 +1,505 @@
+import { PUBLIC_PLAN_CONFIG } from './plans';
+
+/**
+ * Centralized UI vocabulary & copy constants for Rota.
+ * All user-facing terminology lives here so wording can be changed in one place.
+ *
+ * Standardized domain terms:
+ * - Section: Team
+ * - Person: team member
+ * - Actions: Add team member, Invite, Schedule, Departments, Shift
+ */
+export const COPY = {
+  brand: {
+    name: 'ROTA',
+    tagline: 'Intelligent workforce scheduling',
+    orgAdminRole: 'Organization admin',
+    managerRole: 'Manager',
+    teamMemberRole: 'Team member',
+  },
+
+  accountType: {
+    headline: 'How will you use Rota?',
+    subtext: 'Pick the option that fits you',
+    companyTitle: 'Company or organization',
+    companySubtitle: "Manage your team's schedule",
+    companyChecklist: [
+      'Create and publish shifts',
+      'Invite team members and approve requests',
+      'Set up your own departments',
+    ],
+    companyBadge: (trialDays: number, trialSeats: number) =>
+      `${trialDays}-day free trial · ${trialSeats} seats`,
+    workerTitle: 'Team member',
+    workerSubtitle: 'View shifts, swap and set availability',
+    workerChecklist: [
+      'Joins automatically from your email invite',
+      'Or enter an invite code from your manager',
+    ],
+    workerBadge: 'Free account · no billing',
+    continueDefault: 'Continue',
+    continueCompany: 'Continue as a company',
+    continueWorker: 'Continue as a team member',
+    selectHint: 'Select an option to continue',
+    footerPrompt: 'Already have an account?',
+    footerLoginAction: 'Log in',
+    a11yGroupLabel: 'Account type options',
+    a11ySelectedSuffix: 'selected',
+  },
+
+  companySignup: {
+    backLabel: 'Back',
+    stepIndicator: 'Step 1 of 2',
+    headline: 'Create your organization',
+    googleBtn: 'Continue with Google',
+    googleOrgSub: (name: string) =>
+      `Signed in with Google as ${name}. Enter your organization name to finish.`,
+    divider: 'or sign up with email',
+    fullNameLabel: 'Full name',
+    fullNamePlaceholder: 'Alex Morgan',
+    orgNameLabel: 'Organization name',
+    orgNamePlaceholder: 'Northside Operations',
+    industryLabel: 'Organization type',
+    industryPlaceholder: 'Select organization type',
+    industrySearchPlaceholder: 'Search organization type...',
+    industryError: 'Select your organization type.',
+    industryAutoHint: 'Matched from your organization name',
+    customIndustryPlaceholder: 'Describe your organization (e.g. Dental Studio)',
+    countryLabel: 'Country of operation',
+    countryPlaceholder: 'Select country of operation',
+    countrySearchPlaceholder: 'Search country...',
+    countryError: 'Select your country of operation.',
+    emailLabel: 'Work email',
+    emailPlaceholder: 'you@company.com',
+    passwordLabel: 'Password',
+    passwordPlaceholder: 'Create a strong password',
+    showPasswordA11y: 'Show password',
+    hidePasswordA11y: 'Hide password',
+    submitBtn: 'Start free trial',
+    submitGoogleBtn: 'Create organization',
+    termsPrefix: 'By continuing, you agree to the',
+    termsLink: 'Terms',
+    termsJoin: 'and',
+    privacyLink: 'Privacy Policy',
+    footerPrompt: 'Already have an account?',
+    footerSignIn: 'Sign in',
+    emailExistsPrompt: 'This email already has an account.',
+    emailExistsAction: 'Sign in instead',
+    networkFallbackBanner: 'Could not reach the server. Check your connection and try again.',
+  },
+
+  setupDepartments: {
+    backLabel: 'Back',
+    stepIndicator: 'Step 2 of 2',
+    title: (singular: string) => `Add your first ${singular.toLowerCase()}`,
+    subtitle: (plural: string) => `You can add more later under More → ${plural}.`,
+    labelQuestion: 'What do you call them?',
+    inputLabel: (singular: string) => `${singular} name`,
+    inputPlaceholder: (singular: string) => `Enter ${singular.toLowerCase()} name`,
+    addBtn: 'Add',
+    quickAddTitle: 'Quick suggestions for you:',
+    geoSearchLocationsPlaceholder: 'Search state, province or region...',
+    geoSearchCitiesPlaceholder: 'Search city or town...',
+    geoManualHint: 'Type any custom name above if your area is not listed.',
+    loadMoreCities: 'Load more cities',
+    rolesOptionalTitle: 'Add roles / job titles (Optional)',
+    rolesOptionalPlaceholder: 'e.g. Shift Lead, Cashier, Associate',
+    rolesQuickTitle: 'Quick suggestions for you:',
+    addedTitle: (count: number) => `Added (${count})`,
+    emptyTitle: (plural: string) => `No ${plural.toLowerCase()} added yet`,
+    emptySub: (singular: string) =>
+      `Add at least one ${singular.toLowerCase()} above or skip for now to continue to Home.`,
+    removeA11y: (name: string) => `Remove ${name}`,
+    errEmpty: 'Enter a name',
+    errDuplicate: 'You already added that',
+    errMaxLength: 'Keep names at 40 characters or fewer',
+    finishBtn: 'Finish setup',
+    skipBtn: 'Skip for now',
+  },
+
+  tabs: {
+    home: 'Home',
+    schedule: 'Schedule',
+    team: 'Team',
+    inbox: 'Inbox',
+    more: 'More',
+  },
+
+  departments: {
+    label: 'Departments',
+    singular: 'Department',
+    allLabel: (customPlural?: string) => `All ${(customPlural || 'Departments').toLowerCase()}`,
+    manageTitle: (customPlural?: string) => customPlural || 'Departments',
+    manageSubtitle: (customPlural?: string) =>
+      `Add, rename, reorder, or archive ${(customPlural || 'Departments').toLowerCase()} across your organization.`,
+    empty: (customPlural?: string) => `No ${(customPlural || 'departments').toLowerCase()} added yet`,
+    archiveBlockedTitle: 'Cannot archive department',
+    archiveBlockedBody: (name: string, futureCount: number) =>
+      `${name} has ${futureCount} future shift${futureCount === 1 ? '' : 's'} scheduled. Reassign or remove future shifts before archiving.`,
+  },
+
+  roles: {
+    label: 'Roles',
+    singular: 'Role',
+    empty: 'No roles added yet',
+  },
+
+  branches: {
+    label: 'Branches',
+    singular: 'Branch',
+    allLabel: 'All branches',
+    empty: 'No branches added yet',
+  },
+
+  locations: {
+    label: 'Locations',
+    singular: 'Location',
+    empty: 'No locations added yet',
+  },
+
+  templates: {
+    label: 'Shift templates',
+    singular: 'Shift template',
+    empty: 'No shift templates added yet',
+  },
+
+  trial: {
+    bannerPrefix: 'Trial',
+    daysLeft: (days: number) => `Trial · ${days} day${days === 1 ? '' : 's'} left`,
+    badgeTagline: (days: number, seats: number) =>
+      `Full features with ${seats} seats during your ${days}-day trial. Subscribe before expiration.`,
+    shortTrialPill: (daysLeft: number, trialDays = PUBLIC_PLAN_CONFIG.trialDays) =>
+      `${trialDays}-Day Free Trial • ${daysLeft}d Left`,
+    signupSub: (trialDays = PUBLIC_PLAN_CONFIG.trialDays) =>
+      `Create your organization workspace (${trialDays}-day full-feature trial)`,
+    signupBtn: (trialDays = PUBLIC_PLAN_CONFIG.trialDays) =>
+      `Start ${trialDays}-day free trial`,
+    upgrade: 'Upgrade',
+    expiredTitle: 'Trial expired · Read-only mode',
+    expiredSub: 'Upgrade your plan to continue editing your Schedule and adding team members.',
+    readOnlyAlertTitle: 'Workspace is Read-Only',
+    readOnlyAlertBody:
+      `Your ${PUBLIC_PLAN_CONFIG.trialDays}-day free trial has ended. Subscribe to Starter, Team, or Business to continue editing shifts and inviting team members.`,
+  },
+
+  setup: {
+    title: 'Set up your schedule',
+    subtitle: 'Complete these steps to launch your live rota.',
+    progressLabel: (done: number, total: number) => `${done} of ${total} completed`,
+    steps: {
+      addDepartments: {
+        title: (customPlural?: string) => `Add ${(customPlural || 'departments').toLowerCase()}`,
+        subtitle: (customPlural?: string) =>
+          `Create the ${(customPlural || 'departments').toLowerCase()} your team schedules shifts in`,
+        cta: (customSingular?: string) => `Add ${(customSingular || 'department').toLowerCase()}`,
+      },
+      inviteTeam: {
+        title: 'Invite your team',
+        subtitle: 'Send invite links or codes to add your first team member',
+        cta: 'Invite your team',
+      },
+      createFirstShift: {
+        title: 'Create your first shift',
+        subtitle: 'Assign a shift once at least one team member has joined',
+        lockedHint: 'Unlocks when a team member joins',
+        cta: 'New shift',
+      },
+      publishSchedule: {
+        title: 'Publish the schedule',
+        subtitle: 'Make created shifts visible to your team',
+        cta: 'Publish schedule',
+      },
+    },
+  },
+
+  adminHome: {
+    needsAttention: 'Needs attention',
+    approvalsTile: 'Approvals',
+    approvalsSub: 'Join requests & reviews',
+    openShiftsTile: 'Open shifts',
+    openShiftsSub: 'Unfilled slots',
+    notJoinedTile: 'Not joined',
+    notJoinedSub: 'Pending invites',
+
+    onShiftNow: 'On shift now',
+    onShiftSubtitle: (count: number) =>
+      count === 0 ? 'No active check-ins right now' : `${count} active check-in${count === 1 ? '' : 's'}`,
+    overflowExportCsv: 'Export timesheets (CSV)',
+    overflowCopyWeek: 'Copy week',
+    copyWeekSuccessTitle: 'Week copied',
+    copyWeekSuccessBody: (count: number) =>
+      count > 0
+        ? `Copied ${count} shift${count === 1 ? '' : 's'} into next week.`
+        : 'Add shifts to this week before copying to next week.',
+
+    newShiftFab: 'New shift',
+    inviteA11y: 'Invite team member',
+    inboxA11y: 'Open Inbox notifications',
+    overflowA11y: 'Open On shift actions menu',
+    upgradeA11y: 'Upgrade subscription plan',
+
+    recentPeerSwaps: 'Recent Peer Swaps (Auto-Approved)',
+    allInboxLink: 'Open Inbox',
+    revertSwap: 'Revert',
+  },
+
+  schedule: {
+    title: 'Schedule',
+    subtitle: 'Tap any shift to view details or reassign',
+    memberTitle: 'My Schedule',
+    memberSubtitle: 'View assigned shifts, swaps, and disputes',
+    listToggle: 'List',
+    weekToggle: 'Week',
+    searchPlaceholder: 'Search shifts, roles, departments, or team members...',
+    openFilterChip: 'Open shifts only',
+    allFilterChip: 'All shifts',
+    coverageOpen: (openCount: number) => `${openCount} open`,
+    coverageFull: 'Full',
+    unassignedSlot: 'Unassigned (Open)',
+    dayShiftLabel: 'Day',
+    nightShiftLabel: 'Night',
+    emptyTitle: 'No shifts scheduled yet',
+    emptyNewAccountSub:
+      'Add a department, invite your team, and create your first shift to build your schedule.',
+    emptyFilteredSub: 'Try clearing search or switching the selected Department or Day.',
+    emptyActiveAdminSub: 'Tap New shift to create and assign a shift for this day or department.',
+    emptyMemberSub: 'Your upcoming shifts will appear here once your manager publishes your Schedule.',
+    createShiftCta: 'New shift',
+    clearFiltersCta: 'Clear filters',
+    refreshCta: 'Refresh Schedule',
+  },
+
+  team: {
+    title: 'Team',
+    subtitle: (company: string) => `${company || 'Workspace'} directory & invitations`,
+    addMemberBtn: 'Add team member',
+    inviteAction: 'Invite',
+    filters: {
+      all: 'All',
+      pending: 'Pending',
+      invited: 'Invited',
+    },
+    approveBtn: 'Approve',
+    declineBtn: 'Decline',
+    resendInviteBtn: 'Copy invite link',
+    emptyAllTitle: 'No team members yet',
+    emptyAllSub: 'Invite your team to start assigning shifts and managing approvals.',
+    emptyPendingTitle: 'No pending approvals',
+    emptyPendingSub: 'Join requests waiting for your approval will appear here.',
+    emptyInvitedTitle: 'No pending invitations',
+    emptyInvitedSub: 'Invites you send that have not been accepted yet will appear here.',
+    memberFallbackRole: 'Team member',
+  },
+
+  inbox: {
+    title: 'Inbox',
+    subtitle: 'Schedule updates, swaps, approvals, and team alerts',
+    markAllRead: 'Mark all read',
+    emptyTitle: 'Your Inbox is clear',
+    emptySub: 'Shift updates, swap requests, and team notifications will appear here.',
+    unassignedTitle: 'Inbox is empty',
+    unassignedSub:
+      'Once you join an organization, shift assignments, swap updates, and team notifications will appear here.',
+  },
+
+  more: {
+    title: 'More',
+    organizationGroup: 'Organization',
+    reportsGroup: 'Reports',
+    accountGroup: 'Account',
+    supportGroup: 'Support',
+    profileTitle: 'Profile',
+    profileSub: 'Personal details and connected organizations',
+    departmentsTitle: (customPlural?: string) => customPlural || 'Departments',
+    rolesTitle: 'Roles',
+    templatesTitle: 'Shift templates',
+    joinApprovalTitle: 'Join and approval settings',
+    joinApprovalRequiredSub: 'Approval required to join',
+    joinApprovalAutoSub: 'Auto-join with invite code',
+    billingTitle: 'Billing and plan',
+    settingsTitle: 'Notification settings',
+    settingsSub: 'Push and SMS',
+    timesheetsTitle: 'Timesheets',
+    timesheetsSub: 'Export as CSV',
+    hoursCoverageTitle: 'Hours and coverage',
+    hoursCoverageSub: 'Weekly summary',
+    helpTitle: 'Help center',
+    contactSupportTitle: 'Contact support',
+    sendFeedbackTitle: 'Send feedback',
+    logout: 'Sign out',
+  },
+
+  sheets: {
+    newShiftTitle: 'New shift',
+    editShiftTitle: 'Edit shift',
+    shiftDetailsTitle: 'Shift details',
+    roleLabel: 'Role required *',
+    rolePlaceholder: 'e.g. Shift Lead',
+    departmentLabel: (customSingular?: string) => customSingular || 'Department',
+    dayLabel: 'Day',
+    windowLabel: 'Shift window',
+    assignMemberLabel: 'Assign team member',
+    slotsNeededLabel: 'Slots needed',
+    notesLabel: 'Notes / Handover',
+    notesPlaceholder: 'Shift handover details or station instructions...',
+    publishShiftBtn: 'Save shift',
+    reassignBtn: 'Save changes',
+    deleteShiftBtn: 'Delete shift',
+    makeOpenOption: 'Leave open (Unassigned)',
+  },
+
+  states: {
+    loadingLabel: 'Syncing workspace data...',
+    offlineBanner: 'Offline mode · Showing cached workspace data. Pull down to retry.',
+    errorTitle: 'Could not sync latest updates',
+    errorRetry: 'Retry',
+  },
+
+  emailVerification: {
+    bannerTitle: 'Verify your work email',
+    bannerSub: (email?: string) =>
+      email ? `Confirm ${email} to send team invites and activate billing.` : 'Confirm your email to send team invites and activate billing.',
+    verifyNowBtn: 'Verify now',
+    resendBtn: 'Resend code',
+    resendingLabel: 'Sending...',
+    modalTitle: 'Verify your email',
+    modalSubtitle: (email?: string) =>
+      email ? `Enter the 6-digit code sent to ${email}` : 'Enter the 6-digit code sent to your email',
+    codeLabel: '6-digit verification code',
+    codePlaceholder: '000000',
+    submitBtn: 'Confirm email',
+    verifyingBtn: 'Verifying...',
+    closeBtn: 'Verify later',
+    devHintLabel: 'Dev preview code',
+    tapToFill: 'Tap to fill',
+    invalidCodeError: 'Enter the 6-digit code from your email.',
+    sentSuccess: 'A new 6-digit code was sent to your email.',
+    verifiedToastTitle: 'Email verified',
+    verifiedToastBody: 'Team invites and billing are now unlocked.',
+    gatePromptSub: 'Verify your work email first to unlock this action.',
+  },
+
+  onboarding: {
+    carouselA11yLabel: 'Rota introduction',
+    slideGroupLabel: (index: number, total: number) => `${index} of ${total}`,
+    slideAnnouncement: (index: number, total: number) => `Screen ${index} of ${total}`,
+    dotLabel: (index: number) => `Go to screen ${index}`,
+    gridIllustrationA11y: 'Weekly schedule grid with one overlapping shift flagged',
+    skip: 'Skip',
+    next: 'Next',
+    startTrial: 'Start free trial',
+    backA11y: 'Previous screen',
+    footerPrompt: 'Already have an account? ',
+    footerLogin: 'Log in',
+    screen1: {
+      dayLetters: ['M', 'T', 'W', 'T', 'F'] as const,
+      conflictBanner: 'Overlap caught before you publish',
+      pill: 'What is Rota',
+      title: 'Intelligent shift management',
+      body: 'Plan shifts, see coverage at a glance and keep every department running smoothly, all in one place.',
+      features: [
+        'Daily and weekly coverage grids',
+        'Automatic shift conflict detection',
+        'Live updates on every device',
+      ] as const,
+    },
+    screen2: {
+      pill: 'How it works',
+      title: 'Up and running in three steps',
+      body: 'No complicated setup. Here\u2019s the whole journey.',
+      steps: [
+        {
+          title: '1 \u00B7 Set up your departments',
+          desc: 'Add the departments you manage and name them your way.',
+        },
+        {
+          title: '2 \u00B7 Invite your team',
+          desc: 'Share a link or add people by phone or email.',
+        },
+        {
+          title: '3 \u00B7 Publish the schedule',
+          desc: 'Everyone is notified and can swap shifts in the app.',
+        },
+      ] as const,
+      publishedChip: 'Published',
+    },
+    screen3: {
+      notifTitle: 'Schedule published',
+      notifSub: 'Your team has been notified',
+      notifTime: 'now',
+      plusBadge: '+',
+      pill: 'Free to start',
+      title: 'Give your team their time back',
+      body: 'Try every feature free, then choose a plan when you\u2019re ready.',
+      benefits: [
+        'Fewer scheduling mix-ups',
+        'Fewer back-and-forth messages',
+        'Shift swaps handled in the app',
+      ] as const,
+      trialSummary: (days: number, seats: number) =>
+        `${days}-day free trial \u00B7 ${seats} seats`,
+      trialFallback: 'Free trial',
+      trialPolicyLine: 'Team members always join free',
+    },
+  },
+
+  profile: {
+    title: 'Profile & account',
+    backA11y: 'Go back',
+    editBtnA11y: 'Edit profile details',
+    verifiedBadge: 'Verified',
+    unverifiedBadge: 'Not verified',
+    verifyNowBtn: 'Verify email',
+    resendCodeBtn: 'Resend code',
+    changeEmailAction: 'Change email',
+    accountEmailHeading: 'Account email',
+    personalHeading: 'Personal information',
+    organizationHeading: 'Organization & access',
+    securityHeading: 'Security & account',
+    fieldLabels: {
+      fullName: 'Full name',
+      email: 'Email address',
+      mobile: 'Phone / mobile',
+      location: 'Location',
+      language: 'Preferred language',
+      gender: 'Gender',
+      roleSpecialty: 'Job title / specialty',
+      dateOfBirth: 'Date of birth',
+      notSet: 'Not set',
+    },
+    organizationNameLabel: 'Organization',
+    accountRoleLabel: 'Role',
+    changeEmailBtn: 'Change email address',
+    changePasswordBtn: 'Change password',
+    signOutAllBtn: 'Sign out of all devices',
+    signOutBtn: 'Log out',
+    editModalTitle: 'Edit profile details',
+    saveChangesBtn: 'Save changes',
+    savingBtn: 'Saving...',
+    changeEmailModalTitle: 'Change email address',
+    changeEmailModalSub: 'Your new email will require a 6-digit verification code. We notify both your old and new addresses.',
+    newEmailLabel: 'New email address',
+    newEmailPlaceholder: 'you@company.com',
+    currentPasswordLabel: 'Current password',
+    currentPasswordPlaceholder: 'Enter current password',
+    updateEmailBtn: 'Update email',
+    changePasswordModalTitle: 'Change password',
+    changePasswordModalSub: 'Changing your password signs out other active sessions and emails a security notice.',
+    newPasswordLabel: 'New password',
+    newPasswordPlaceholder: 'Create a strong password',
+    updatePasswordBtn: 'Update password',
+    passwordUpdatedTitle: 'Password updated',
+    passwordUpdatedBody: 'Your password has been updated and a security alert was sent to your email.',
+    emailUpdatedTitle: 'Email updated',
+    emailUpdatedBody: 'Your email was updated. Please verify the new address with the 6-digit code sent to you.',
+    profileUpdatedTitle: 'Profile updated',
+    profileUpdatedBody: 'Your profile information has been saved.',
+    signedOutAllTitle: 'All sessions signed out',
+    signedOutAllBody: 'A confirmation and security notice was sent to your email.',
+  },
+} as const;
+
+export const ILLUSTRATION_SAMPLE = {
+  gridInitials: ['AM', 'KT', 'JR'] as const,
+  stackInitials: ['AM', 'KT', 'JR'] as const,
+} as const;

@@ -1,0 +1,396 @@
+import type { ColumnType, Generated } from 'kysely';
+
+export type TimestampCol = ColumnType<Date, Date | string | undefined, Date | string | undefined>;
+export type NullableTimestampCol = ColumnType<
+  Date | null,
+  Date | string | null | undefined,
+  Date | string | null | undefined
+>;
+
+export interface SchemaMigrationsTable {
+  version: string;
+  checksum: string;
+  applied_at: Generated<Date>;
+}
+
+export interface TeamsTable {
+  id: string;
+  name: string;
+  plan: Generated<string>;
+  seats_limit: Generated<number>;
+  extra_seats: Generated<number>;
+  invite_code: string | null;
+  country_code: string | null;
+  country_name: string | null;
+  industry: string | null;
+  custom_industry: string | null;
+  billing_cycle_anchor: Generated<Date>;
+  trial_starts_at: TimestampCol;
+  trial_ends_at: TimestampCol;
+  subscription_status: Generated<string>;
+  grace_period_end: NullableTimestampCol;
+  paystack_subscription_code: string | null;
+  paystack_customer_code: string | null;
+  default_target_working_days: Generated<number>;
+  default_max_working_days: Generated<number>;
+  default_weekly_hours_limit: Generated<number>;
+  default_min_rest_hours: Generated<number>;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface DepartmentsTable {
+  id: string;
+  team_id: string;
+  name: string;
+  category: Generated<string>;
+  sort_order: Generated<number>;
+  location_label: string | null;
+  created_at: Generated<Date>;
+}
+
+export interface UsersTable {
+  id: string;
+  team_id: string | null;
+  email: string;
+  email_verified: Generated<boolean>;
+  password_hash: string;
+  name: string;
+  role: Generated<string>;
+  membership_status: Generated<string>;
+  mobile: string | null;
+  location: string | null;
+  language: string | null;
+  gender: string | null;
+  skill_area: string | null;
+  date_of_birth: string | null;
+  avatar_url: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface TeamEmployeeSequencesTable {
+  team_id: string;
+  next_number: number;
+  updated_at: TimestampCol;
+}
+
+export interface TeamMembershipsTable {
+  id: string;
+  user_id: string;
+  team_id: string;
+  role: Generated<string>;
+  membership_status: Generated<string>;
+  assigned_branch: string | null;
+  authorized_branches: string[] | null;
+  rota_employee_id: Generated<string>;
+  company_staff_id: string | null;
+  target_working_days: number | null;
+  max_working_days: number | null;
+  target_weekly_hours: number | null;
+  max_weekly_hours: number | null;
+  joined_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface TeamInvitationsTable {
+  id: string;
+  team_id: string;
+  email: string | null;
+  full_name: string | null;
+  skill_area: string | null;
+  mobile: string | null;
+  invite_code: string;
+  role: Generated<string>;
+  assigned_branch: string | null;
+  authorized_branches: string[] | null;
+  company_staff_id: string | null;
+  token_hash: string;
+  status: Generated<string>;
+  invited_by: string | null;
+  expires_at: TimestampCol;
+  created_at: Generated<Date>;
+}
+
+export interface RefreshTokensTable {
+  id: string;
+  user_id: string;
+  family_id: string;
+  token_hash: string;
+  is_revoked: Generated<boolean>;
+  expires_at: TimestampCol;
+  created_at: Generated<Date>;
+}
+
+export interface MagicLinksTable {
+  id: string;
+  email: string;
+  token_hash: string;
+  otp_hash: string;
+  attempts: Generated<number>;
+  is_used: Generated<boolean>;
+  expires_at: TimestampCol;
+  created_at: Generated<Date>;
+}
+
+export interface ShiftsTable {
+  id: string;
+  team_id: string;
+  user_id: string | null;
+  invited_email: string | null;
+  role_required: string;
+  department: Generated<string>;
+  branch: string | null;
+  location: string | null;
+  rotation_pattern: Generated<string>;
+  notes: string | null;
+  start_time: TimestampCol;
+  end_time: TimestampCol;
+  status: Generated<string>;
+  needs_coverage: Generated<boolean>;
+  conflict_flag: Generated<boolean>;
+  conflict_reason: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface TimeEntriesTable {
+  id: string;
+  team_id: string;
+  shift_id: string | null;
+  user_id: string;
+  clock_in_at: Generated<Date>;
+  break_start_at: NullableTimestampCol;
+  break_minutes: Generated<number>;
+  clock_out_at: NullableTimestampCol;
+  status: Generated<string>;
+  is_approved: Generated<boolean>;
+  approved_by: string | null;
+  location_note: string | null;
+  created_at: Generated<Date>;
+}
+
+export interface StaffAvailabilityTable {
+  id: string;
+  user_id: string;
+  team_id: string;
+  day_of_week: number;
+  is_available: Generated<boolean>;
+  preferred_window: Generated<string>;
+  start_time: string | null;
+  end_time: string | null;
+  effective_from: ColumnType<string | null, string | null | undefined, string | null | undefined>;
+  effective_to: ColumnType<string | null, string | null | undefined, string | null | undefined>;
+  source_request_id: string | null;
+  approved_by: string | null;
+  approved_at: NullableTimestampCol;
+  updated_at: TimestampCol;
+}
+
+export interface StaffAvailabilityHistoryTable {
+  id: string;
+  team_id: string;
+  user_id: string;
+  effective_from: ColumnType<string | null, string | null | undefined, string | null | undefined>;
+  effective_to: ColumnType<string | null, string | null | undefined, string | null | undefined>;
+  snapshot: Record<string, any> | any[];
+  source_request_id: string | null;
+  approved_by: string | null;
+  approved_at: NullableTimestampCol;
+  archived_at: Generated<Date>;
+}
+
+export interface AvailabilityChangeRequestsTable {
+  id: string;
+  team_id: string;
+  user_id: string;
+  membership_id: string | null;
+  effective_from: ColumnType<string, string, string>;
+  effective_to: ColumnType<string | null, string | null | undefined, string | null | undefined>;
+  requested_days: any[];
+  previous_snapshot: any[] | null;
+  reason: string;
+  status: Generated<string>;
+  manager_comment: string | null;
+  clarification_prompt: string | null;
+  reviewed_by: string | null;
+  decision_at: NullableTimestampCol;
+  idempotency_key: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface TimeOffRequestsTable {
+  id: string;
+  team_id: string;
+  user_id: string;
+  membership_id: string | null;
+  start_date: ColumnType<string, string, string>;
+  end_date: ColumnType<string, string, string>;
+  is_partial_day: Generated<boolean>;
+  start_time: string | null;
+  end_time: string | null;
+  leave_type: Generated<string>;
+  reason: string | null;
+  explanation: string | null;
+  status: Generated<string>;
+  manager_comment: string | null;
+  clarification_prompt: string | null;
+  reviewed_by: string | null;
+  decision_at: NullableTimestampCol;
+  withdrawn_at: NullableTimestampCol;
+  cancellation_status: string | null;
+  cancellation_reason: string | null;
+  cancellation_reviewed_by: string | null;
+  cancellation_decision_at: NullableTimestampCol;
+  idempotency_key: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface AbsenceReportsTable {
+  id: string;
+  team_id: string;
+  user_id: string;
+  membership_id: string | null;
+  shift_id: string | null;
+  absence_date: ColumnType<string, string, string>;
+  absence_time: string | null;
+  category: Generated<string>;
+  explanation: string;
+  status: Generated<string>;
+  flagged_for_coverage: Generated<boolean>;
+  acknowledged_by: string | null;
+  acknowledged_at: NullableTimestampCol;
+  manager_notes: string | null;
+  resolved_by: string | null;
+  resolved_at: NullableTimestampCol;
+  idempotency_key: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface ShiftSwapsTable {
+  id: string;
+  team_id: string;
+  shift_id: string;
+  requester_id: string;
+  target_user_id: string | null;
+  peer_status: Generated<string>;
+  auto_approved: Generated<boolean>;
+  requires_admin: Generated<boolean>;
+  status: Generated<string>;
+  reviewed_by: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface ShiftDisputesTable {
+  id: string;
+  team_id: string;
+  shift_id: string;
+  user_id: string;
+  category: Generated<string>;
+  reason: string;
+  status: Generated<string>;
+  admin_notes: string | null;
+  reviewed_by: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface ActivityFeedTable {
+  id: string;
+  team_id: string;
+  actor_id: string | null;
+  type: string;
+  details: Generated<Record<string, any>>;
+  visibility: Generated<string>;
+  target_user_id: string | null;
+  idempotency_key: string | null;
+  created_at: Generated<Date>;
+}
+
+export interface UserSettingsTable {
+  user_id: string;
+  quiet_hours_enabled: Generated<boolean>;
+  quiet_hours_start: Generated<string>;
+  quiet_hours_end: Generated<string>;
+  timezone: Generated<string>;
+  language: Generated<string>;
+  theme: Generated<string>;
+  notify_shift_changes: Generated<boolean>;
+  notify_swap_requests: Generated<boolean>;
+  notify_billing: Generated<boolean>;
+  updated_at: TimestampCol;
+}
+
+export interface PushTokensTable {
+  id: string;
+  user_id: string;
+  device_id: string;
+  push_token: string;
+  platform: string;
+  is_valid: Generated<boolean>;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface LedgerTable {
+  id: string;
+  team_id: string;
+  amount_cents: number;
+  currency: Generated<string>;
+  type: string;
+  description: string;
+  reference: string;
+  created_at: Generated<Date>;
+}
+
+export interface ProcessedWebhooksTable {
+  event_id: string;
+  provider: Generated<string>;
+  event_type: string;
+  processed_at: Generated<Date>;
+}
+
+export interface WeeklyStaffingRequirementsTable {
+  id: string;
+  team_id: string;
+  week_start: ColumnType<string, string, string>;
+  day_of_week: number;
+  shift_window: string;
+  required_count: Generated<number>;
+  department: Generated<string>;
+  branch: string | null;
+  updated_by: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface RotaDatabase {
+  schema_migrations: SchemaMigrationsTable;
+  teams: TeamsTable;
+  team_employee_sequences: TeamEmployeeSequencesTable;
+  departments: DepartmentsTable;
+  users: UsersTable;
+  team_memberships: TeamMembershipsTable;
+  team_invitations: TeamInvitationsTable;
+  refresh_tokens: RefreshTokensTable;
+  magic_links: MagicLinksTable;
+  shifts: ShiftsTable;
+  time_entries: TimeEntriesTable;
+  staff_availability: StaffAvailabilityTable;
+  staff_availability_history: StaffAvailabilityHistoryTable;
+  availability_change_requests: AvailabilityChangeRequestsTable;
+  time_off_requests: TimeOffRequestsTable;
+  absence_reports: AbsenceReportsTable;
+  shift_swaps: ShiftSwapsTable;
+  shift_disputes: ShiftDisputesTable;
+  activity_feed: ActivityFeedTable;
+  user_settings: UserSettingsTable;
+  push_tokens: PushTokensTable;
+  ledger: LedgerTable;
+  processed_webhooks: ProcessedWebhooksTable;
+  weekly_staffing_requirements: WeeklyStaffingRequirementsTable;
+}

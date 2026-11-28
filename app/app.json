@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "Rota",
+    "slug": "rota-workforce",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "rota",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "backgroundColor": "#2563EB"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.productengineer.rota"
+    },
+    "android": {
+      "package": "com.productengineer.rota",
+      "softwareKeyboardLayoutMode": "resize",
+      "adaptiveIcon": {
+        "backgroundColor": "#2563EB"
+      }
+    },
+    "web": {
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-asset",
+      "expo-font",
+      "expo-status-bar"
+    ]
+  }
+}
