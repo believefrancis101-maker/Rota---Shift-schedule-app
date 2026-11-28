@@ -363,10 +363,10 @@ export interface ShiftConflictAlert {
 }
 
 export interface TeamSchedulingRules {
-  defaultTargetWorkingDays: number;
-  defaultMaxWorkingDays: number;
-  defaultWeeklyHoursLimit: number;
-  defaultMinRestHours: number;
+  defaultTargetWorkingDays: number | null;
+  defaultMaxWorkingDays: number | null;
+  defaultWeeklyHoursLimit: number | null;
+  defaultMinRestHours: number | null;
 }
 
 export interface StaffingRequirementItem {
@@ -1256,10 +1256,10 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     return `${mon.getFullYear()}-${String(mon.getMonth() + 1).padStart(2, '0')}-${String(mon.getDate()).padStart(2, '0')}`;
   })(),
   schedulingRules: {
-    defaultTargetWorkingDays: 5,
-    defaultMaxWorkingDays: 5,
-    defaultWeeklyHoursLimit: 40,
-    defaultMinRestHours: 11,
+    defaultTargetWorkingDays: null,
+    defaultMaxWorkingDays: null,
+    defaultWeeklyHoursLimit: null,
+    defaultMinRestHours: null,
   },
   staffingRequirementsByWeek: {},
   builderIssues: [],

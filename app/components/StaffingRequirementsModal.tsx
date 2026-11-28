@@ -115,19 +115,19 @@ export function StaffingRequirementsModal({
                     onPress={() =>
                       setRules((r) => ({
                         ...r,
-                        defaultMaxWorkingDays: Math.max(1, r.defaultMaxWorkingDays - 1),
+                        defaultMaxWorkingDays: r.defaultMaxWorkingDays == null ? null : Math.max(1, r.defaultMaxWorkingDays - 1),
                       }))
                     }
                   >
                     <Ionicons name="remove" size={16} color="#2563EB" />
                   </TouchableOpacity>
-                  <Text style={styles.stepVal}>{rules.defaultMaxWorkingDays}d</Text>
+                  <Text style={styles.stepVal}>{rules.defaultMaxWorkingDays == null ? 'Not set' : `${rules.defaultMaxWorkingDays}d`}</Text>
                   <TouchableOpacity
                     style={styles.stepBtn}
                     onPress={() =>
                       setRules((r) => ({
                         ...r,
-                        defaultMaxWorkingDays: Math.min(7, r.defaultMaxWorkingDays + 1),
+                        defaultMaxWorkingDays: r.defaultMaxWorkingDays == null ? 5 : Math.min(7, r.defaultMaxWorkingDays + 1),
                       }))
                     }
                   >
@@ -144,19 +144,19 @@ export function StaffingRequirementsModal({
                     onPress={() =>
                       setRules((r) => ({
                         ...r,
-                        defaultWeeklyHoursLimit: Math.max(8, r.defaultWeeklyHoursLimit - 4),
+                        defaultWeeklyHoursLimit: r.defaultWeeklyHoursLimit == null ? null : Math.max(8, r.defaultWeeklyHoursLimit - 4),
                       }))
                     }
                   >
                     <Ionicons name="remove" size={16} color="#2563EB" />
                   </TouchableOpacity>
-                  <Text style={styles.stepVal}>{rules.defaultWeeklyHoursLimit}h</Text>
+                  <Text style={styles.stepVal}>{rules.defaultWeeklyHoursLimit == null ? 'Not set' : `${rules.defaultWeeklyHoursLimit}h`}</Text>
                   <TouchableOpacity
                     style={styles.stepBtn}
                     onPress={() =>
                       setRules((r) => ({
                         ...r,
-                        defaultWeeklyHoursLimit: Math.min(80, r.defaultWeeklyHoursLimit + 4),
+                        defaultWeeklyHoursLimit: r.defaultWeeklyHoursLimit == null ? 40 : Math.min(80, r.defaultWeeklyHoursLimit + 4),
                       }))
                     }
                   >

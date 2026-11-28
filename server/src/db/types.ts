@@ -31,10 +31,10 @@ export interface TeamsTable {
   grace_period_end: NullableTimestampCol;
   paystack_subscription_code: string | null;
   paystack_customer_code: string | null;
-  default_target_working_days: Generated<number>;
-  default_max_working_days: Generated<number>;
-  default_weekly_hours_limit: Generated<number>;
-  default_min_rest_hours: Generated<number>;
+  default_target_working_days: Generated<number | null>;
+  default_max_working_days: Generated<number | null>;
+  default_weekly_hours_limit: Generated<number | null>;
+  default_min_rest_hours: Generated<number | null>;
   created_at: Generated<Date>;
   updated_at: TimestampCol;
 }

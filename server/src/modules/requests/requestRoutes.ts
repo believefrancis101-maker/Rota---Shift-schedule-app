@@ -621,6 +621,8 @@ export async function checkShiftAssignmentRestrictions(
     startTime: string;
     endTime: string;
     includePendingRequests: boolean;
+    /** When true, database read failures throw instead of falling back to in-memory state. */
+    strictDb?: boolean;
   },
   deps: Pick<
     RequestRoutesDeps,
@@ -630,7 +632,7 @@ export async function checkShiftAssignmentRestrictions(
     | 'inMemoryAvailabilityRequestsByTeam'
   >
 ): Promise<{ conflict: boolean; reason?: string }> {
-  const { teamId, userId, startTime, endTime, includePendingRequests } = params;
+  const { teamId, userId, startTime, endTime, includePendingRequests, strictDb = false } = params;
   const targetStatuses = includePendingRequests
     ? ['APPROVED', 'PENDING', 'CLARIFICATION_REQUESTED']
     : ['APPROVED'];
@@ -661,7 +663,9 @@ export async function checkShiftAssignmentRestrictions(
     for (const r of dbRes.rows) {
       leaveMap.set(r.id, r);
     }
-  } catch { }
+  } catch (err) {
+    if (strictDb) throw err;
+  }
 
   for (const r of deps.inMemoryTimeOffByTeam.get(teamId) || []) {
     if (r.userId === userId && targetStatuses.includes(r.status) && !leaveMap.has(r.id)) {
@@ -700,7 +704,9 @@ export async function checkShiftAssignmentRestrictions(
         await deps.getDbClientForRead(userId)
       );
       for (const r of dbAvailReq.rows) pendingAvailMap.set(r.id, r);
-    } catch { }
+    } catch (err) {
+      if (strictDb) throw err;
+    }
 
     for (const r of deps.inMemoryAvailabilityRequestsByTeam.get(teamId) || []) {
       if (
@@ -749,7 +755,9 @@ export async function checkShiftAssignmentRestrictions(
       await deps.getDbClientForRead(userId)
     );
     approvedRules.push(...dbSa.rows);
-  } catch { }
+  } catch (err) {
+    if (strictDb) throw err;
+  }
 
   if (approvedRules.length === 0) {
     const mem = deps.inMemoryAvailabilityByTeamUser.get(`${teamId}::${userId}`);

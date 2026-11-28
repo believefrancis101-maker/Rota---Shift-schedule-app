@@ -139,11 +139,16 @@ export function registerScheduleBuilderRoutes(
           ? req.query.department.trim()
           : null;
 
-      let rules = {
-        defaultTargetWorkingDays: 5,
-        defaultMaxWorkingDays: 5,
-        defaultWeeklyHoursLimit: 40,
-        defaultMinRestHours: 11,
+      let rules: {
+        defaultTargetWorkingDays: number | null;
+        defaultMaxWorkingDays: number | null;
+        defaultWeeklyHoursLimit: number | null;
+        defaultMinRestHours: number | null;
+      } = {
+        defaultTargetWorkingDays: null,
+        defaultMaxWorkingDays: null,
+        defaultWeeklyHoursLimit: null,
+        defaultMinRestHours: null,
       };
       let shifts: any[] = [];
       let members: any[] = [];
@@ -156,15 +161,15 @@ export function registerScheduleBuilderRoutes(
       try {
         const pool = await getDbClientForRead(req.user!.id);
         const teamRes = await pool.query<{
-          defaultTargetWorkingDays: number;
-          defaultMaxWorkingDays: number;
-          defaultWeeklyHoursLimit: number;
-          defaultMinRestHours: number;
+          defaultTargetWorkingDays: number | null;
+          defaultMaxWorkingDays: number | null;
+          defaultWeeklyHoursLimit: number | null;
+          defaultMinRestHours: number | null;
         }>(
-          `SELECT COALESCE(default_target_working_days, 5) as "defaultTargetWorkingDays",
-                  COALESCE(default_max_working_days, 5) as "defaultMaxWorkingDays",
-                  COALESCE(default_weekly_hours_limit, 40)::float as "defaultWeeklyHoursLimit",
-                  COALESCE(default_min_rest_hours, 11)::float as "defaultMinRestHours"
+          `SELECT default_target_working_days as "defaultTargetWorkingDays",
+                  default_max_working_days as "defaultMaxWorkingDays",
+                  default_weekly_hours_limit::float as "defaultWeeklyHoursLimit",
+                  default_min_rest_hours::float as "defaultMinRestHours"
            FROM teams WHERE id = $1 LIMIT 1`,
           [teamId]
         );
@@ -387,15 +392,22 @@ export function registerScheduleBuilderRoutes(
         }
       }
 
-      const memberRules: MemberScheduleRule[] = members.map((m) => ({
-        userId: m.userId || m.id,
-        staffName: m.name,
-        rotaEmployeeId: m.rotaEmployeeId,
-        targetWorkingDays: Number(m.targetWorkingDays ?? rules.defaultTargetWorkingDays),
-        maxWorkingDays: Number(m.maxWorkingDays ?? rules.defaultMaxWorkingDays),
-        targetWeeklyHours: Number(m.targetWeeklyHours ?? rules.defaultWeeklyHoursLimit),
-        maxWeeklyHours: Number(m.maxWeeklyHours ?? rules.defaultWeeklyHoursLimit),
-      }));
+      const memberRules: MemberScheduleRule[] = members.map((m) => {
+        const resolveNum = (v: any): number | null => {
+          if (v === null || v === undefined) return null;
+          const n = Number(v);
+          return Number.isFinite(n) ? n : null;
+        };
+        return {
+          userId: m.userId || m.id,
+          staffName: m.name,
+          rotaEmployeeId: m.rotaEmployeeId,
+          targetWorkingDays: (resolveNum(m.targetWorkingDays) ?? resolveNum(rules.defaultTargetWorkingDays) ?? 0) as any,
+          maxWorkingDays: (resolveNum(m.maxWorkingDays) ?? resolveNum(rules.defaultMaxWorkingDays)) as any,
+          targetWeeklyHours: (resolveNum(m.targetWeeklyHours) ?? resolveNum(rules.defaultWeeklyHoursLimit) ?? 0) as any,
+          maxWeeklyHours: (resolveNum(m.maxWeeklyHours) ?? resolveNum(rules.defaultWeeklyHoursLimit)) as any,
+        };
+      });
 
       const builderShifts: BuilderShiftInput[] = shifts.map((s) => ({
         id: s.id,
@@ -419,7 +431,7 @@ export function registerScheduleBuilderRoutes(
         staffingRequirements,
         leaveRequestsByUser: leaveByUser,
         availabilityByUser: availByUser,
-        minRestHours: rules.defaultMinRestHours,
+        minRestHours: rules.defaultMinRestHours ?? undefined,
       });
 
       const draftCount = shifts.filter((s) => s.status === 'DRAFT').length;
@@ -515,23 +527,25 @@ export function registerScheduleBuilderRoutes(
       try {
         await withTenantTransaction(teamId, async (trx) => {
           if (teamDefaults && typeof teamDefaults === 'object') {
-            const targetDays = Number(teamDefaults.defaultTargetWorkingDays);
-            const maxDays = Number(teamDefaults.defaultMaxWorkingDays);
-            const hoursLimit = Number(teamDefaults.defaultWeeklyHoursLimit);
-            const minRest = Number(teamDefaults.defaultMinRestHours);
+            const has = (k: string) => Object.prototype.hasOwnProperty.call(teamDefaults, k);
+            const asNullableNum = (v: any) => (v === null ? null : Number(v));
+            const targetDays = asNullableNum((teamDefaults as any).defaultTargetWorkingDays);
+            const maxDays = asNullableNum((teamDefaults as any).defaultMaxWorkingDays);
+            const hoursLimit = asNullableNum((teamDefaults as any).defaultWeeklyHoursLimit);
+            const minRest = asNullableNum((teamDefaults as any).defaultMinRestHours);
             await trx
               .updateTable('teams')
               .set({
-                ...(Number.isInteger(targetDays) && targetDays >= 1 && targetDays <= 7
+                ...(has('defaultTargetWorkingDays') && (targetDays === null || (Number.isInteger(targetDays) && targetDays >= 1 && targetDays <= 7))
                   ? { default_target_working_days: targetDays }
                   : {}),
-                ...(Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 7
+                ...(has('defaultMaxWorkingDays') && (maxDays === null || (Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 7))
                   ? { default_max_working_days: maxDays }
                   : {}),
-                ...(Number.isFinite(hoursLimit) && hoursLimit >= 1 && hoursLimit <= 168
+                ...(has('defaultWeeklyHoursLimit') && (hoursLimit === null || (Number.isFinite(hoursLimit) && hoursLimit >= 1 && hoursLimit <= 168))
                   ? { default_weekly_hours_limit: hoursLimit }
                   : {}),
-                ...(Number.isFinite(minRest) && minRest >= 0 && minRest <= 24
+                ...(has('defaultMinRestHours') && (minRest === null || (Number.isFinite(minRest) && minRest >= 0 && minRest <= 24))
                   ? { default_min_rest_hours: minRest }
                   : {}),
                 updated_at: new Date(),

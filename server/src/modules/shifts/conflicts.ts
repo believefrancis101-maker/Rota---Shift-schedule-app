@@ -3,10 +3,13 @@
  *
  * Checks before publishing/assigning/swapping a shift:
  * 1. Overlap conflict (double-booked in the same time window)
- * 2. Rest / Fatigue guardrail (< 11 hours rest between adjacent shifts)
- * 3. Weekly hours cap (> 40 hours scheduled in the same week)
+ * 2. Rest / Fatigue guardrail (only when organisation configures min rest hours)
+ * 3. Weekly hours cap (only when organisation configures max weekly hours)
  * 4. Approved Time-Off / Leave conflict
  * 5. Staff Weekly Availability & Preferred Shift Window
+ *
+ * Rota does not invent universal scheduling/employment thresholds. Organisation
+ * configuration is the source of truth; unconfigured rules are not enforced.
  */
 
 export interface ExistingShiftRecord {
@@ -53,10 +56,10 @@ export interface MemberScheduleRule {
   userId: string;
   staffName: string;
   rotaEmployeeId?: string | null;
-  targetWorkingDays: number;
-  maxWorkingDays: number;
-  targetWeeklyHours: number;
-  maxWeeklyHours: number;
+  targetWorkingDays: number | null;
+  maxWorkingDays: number | null;
+  targetWeeklyHours: number | null;
+  maxWeeklyHours: number | null;
 }
 
 export interface StaffingRequirementRule {
@@ -87,10 +90,10 @@ export interface MemberWeeklyStats {
   scheduledHours: number;
   workingDaysCount: number;
   workingDayIndices: number[];
-  targetWorkingDays: number;
-  maxWorkingDays: number;
-  targetWeeklyHours: number;
-  maxWeeklyHours: number;
+  targetWorkingDays: number | null;
+  maxWorkingDays: number | null;
+  targetWeeklyHours: number | null;
+  maxWeeklyHours: number | null;
   exceedsWorkingDays: boolean;
   exceedsWeeklyHours: boolean;
 }
@@ -312,7 +315,13 @@ export function detectShiftConflicts(
   },
   existingShifts: ExistingShiftRecord[],
   leaveRequests: LeaveRecord[] = [],
-  staffAvailability: AvailabilityRecord[] = []
+  staffAvailability: AvailabilityRecord[] = [],
+  options?: {
+    /** Organisation-configured weekly-hours max; if null/undefined, no universal overtime warning is emitted. */
+    maxWeeklyHours?: number | null;
+    /** Organisation-configured rest-hours threshold; if null/undefined, no universal fatigue rule is emitted. */
+    minRestHours?: number | null;
+  }
 ): ConflictAlert[] {
   const alerts: ConflictAlert[] = [];
   const staff = candidate.assignedStaffName.trim();
@@ -332,7 +341,12 @@ export function detectShiftConflicts(
     (s) => s.id !== candidate.id && matchesShiftCandidateIdentity(candidate, s)
   );
 
-  // 1 & 2. Overlap + Rest Window (< 11 hours)
+  const restHours =
+    typeof options?.minRestHours === 'number' && Number.isFinite(options.minRestHours) && options.minRestHours > 0
+      ? options.minRestHours
+      : null;
+
+  // 1 & 2. Overlap + Rest Window (< configured/default rest hours)
   for (const s of staffShifts) {
     const sStart = new Date(s.startTime).getTime();
     const sEnd = new Date(s.endTime).getTime();
@@ -347,7 +361,7 @@ export function detectShiftConflicts(
       const gapBeforeHrs = (candStart - sEnd) / (1000 * 60 * 60);
       const gapAfterHrs = (sStart - candEnd) / (1000 * 60 * 60);
 
-      if ((gapBeforeHrs >= 0 && gapBeforeHrs < MIN_REST_HOURS) || (gapAfterHrs >= 0 && gapAfterHrs < MIN_REST_HOURS)) {
+      if (restHours !== null && ((gapBeforeHrs >= 0 && gapBeforeHrs < restHours) || (gapAfterHrs >= 0 && gapAfterHrs < restHours))) {
         const minGap = Math.min(
           gapBeforeHrs >= 0 ? gapBeforeHrs : Infinity,
           gapAfterHrs >= 0 ? gapAfterHrs : Infinity
@@ -355,25 +369,31 @@ export function detectShiftConflicts(
         alerts.push({
           type: 'FATIGUE',
           severity: 'WARNING',
-          message: `Fatigue Alert: Only ${minGap.toFixed(1)}h rest between shifts (minimum ${MIN_REST_HOURS}h recommended).`,
+          message: `Fatigue Alert: Only ${minGap.toFixed(1)}h rest between shifts (minimum ${restHours}h recommended).`,
         });
       }
     }
   }
 
-  // 3. Weekly Overtime Cap (> 40h)
-  const candDurationHrs = Math.max(0, (candEnd - candStart) / (1000 * 60 * 60));
-  const totalWeeklyHrs =
-    staffShifts.reduce((acc, s) => {
-      return acc + Math.max(0, (new Date(s.endTime).getTime() - new Date(s.startTime).getTime()) / (1000 * 60 * 60));
-    }, 0) + candDurationHrs;
+  // 3. Weekly Overtime - only when an organisation-configured weekly-hours max is provided.
+  const maxWeeklyHours =
+    typeof options?.maxWeeklyHours === 'number' && Number.isFinite(options.maxWeeklyHours) && options.maxWeeklyHours > 0
+      ? options.maxWeeklyHours
+      : null;
+  if (maxWeeklyHours !== null) {
+    const candDurationHrs = Math.max(0, (candEnd - candStart) / (1000 * 60 * 60));
+    const totalWeeklyHrs =
+      staffShifts.reduce((acc, s) => {
+        return acc + Math.max(0, (new Date(s.endTime).getTime() - new Date(s.startTime).getTime()) / (1000 * 60 * 60));
+      }, 0) + candDurationHrs;
 
-  if (totalWeeklyHrs > WEEKLY_OVERTIME_CAP_HOURS) {
-    alerts.push({
-      type: 'OVERTIME',
-      severity: 'WARNING',
-      message: `Overtime Warning: ${displayStaff} will reach ${totalWeeklyHrs.toFixed(1)}h scheduled (over ${WEEKLY_OVERTIME_CAP_HOURS}h cap).`,
-    });
+    if (totalWeeklyHrs > maxWeeklyHours) {
+      alerts.push({
+        type: 'OVERTIME',
+        severity: 'WARNING',
+        message: `Overtime Warning: ${displayStaff} will reach ${totalWeeklyHrs.toFixed(1)}h scheduled (over ${maxWeeklyHours}h cap).`,
+      });
+    }
   }
 
   // 4. Approved Leave Conflict (supports full day & partial day)
@@ -428,7 +448,7 @@ export function evaluateWeeklySchedule(params: {
   staffingRequirements: StaffingRequirementRule[];
   leaveRequestsByUser: Map<string, LeaveRecord[]>;
   availabilityByUser: Map<string, AvailabilityRecord[]>;
-  minRestHours?: number;
+  minRestHours?: number | null;
 }): {
   memberStats: MemberWeeklyStats[];
   coverageByDayWindow: WindowCoverageSummary[];
@@ -447,8 +467,10 @@ export function evaluateWeeklySchedule(params: {
     staffingRequirements,
     leaveRequestsByUser,
     availabilityByUser,
-    minRestHours = MIN_REST_HOURS,
+    minRestHours,
   } = params;
+  const configuredMinRestHours =
+    typeof minRestHours === 'number' && Number.isFinite(minRestHours) && minRestHours > 0 ? minRestHours : null;
 
   const issues: WeeklyReviewIssue[] = [];
   const seenIssueKeys = new Set<string>();
@@ -560,13 +582,13 @@ export function evaluateWeeklySchedule(params: {
           });
         } else {
           const gapHrs = (bStart - aEnd) / 3600000;
-          if (gapHrs >= 0 && gapHrs < minRestHours) {
+          if (configuredMinRestHours !== null && gapHrs >= 0 && gapHrs < configuredMinRestHours) {
             addIssue({
               id: `rest-${a.id}-${b.id}`,
               category: 'FATIGUE',
               severity: 'WARNING',
               title: 'Insufficient rest period',
-              message: `${m.staffName} has only ${gapHrs.toFixed(1)}h rest between shifts (min ${minRestHours}h).`,
+              message: `${m.staffName} has only ${gapHrs.toFixed(1)}h rest between shifts (min ${configuredMinRestHours}h).`,
               shiftId: b.id,
               userId: m.userId,
               dayIndex: dayIndexForIso(b.startTime),
@@ -578,8 +600,10 @@ export function evaluateWeeklySchedule(params: {
 
     const roundedHours = Math.round(totalHours * 10) / 10;
     const workingDaysCount = workedDays.size;
-    const exceedsWorkingDays = workingDaysCount > m.maxWorkingDays;
-    const exceedsWeeklyHours = roundedHours > m.maxWeeklyHours;
+    const hasMaxWorkingDays = typeof m.maxWorkingDays === 'number' && Number.isFinite(m.maxWorkingDays) && m.maxWorkingDays > 0;
+    const hasMaxWeeklyHours = typeof m.maxWeeklyHours === 'number' && Number.isFinite(m.maxWeeklyHours) && m.maxWeeklyHours > 0;
+    const exceedsWorkingDays = hasMaxWorkingDays && workingDaysCount > (m.maxWorkingDays as number);
+    const exceedsWeeklyHours = hasMaxWeeklyHours && roundedHours > (m.maxWeeklyHours as number);
 
     if (exceedsWorkingDays) {
       addIssue({

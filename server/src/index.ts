@@ -4395,6 +4395,28 @@ app.post('/api/teams/:teamId/swaps/:swapId/peer-respond', authenticate, enforceT
   let conflictReason = '';
 
   if (targetShift) {
+    let resolvedMaxWeeklyHours: number | null = null;
+    let resolvedMinRestHours: number | null = null;
+    try {
+      const ruleRes = await primaryPool.query<{ defaultMaxWeeklyHours: number | null; defaultMinRestHours: number | null; memberMaxWeeklyHours: number | null }>(
+        `SELECT t.default_weekly_hours_limit::float as "defaultMaxWeeklyHours",
+                t.default_min_rest_hours::float as "defaultMinRestHours",
+                tm.max_weekly_hours::float as "memberMaxWeeklyHours"
+         FROM teams t
+         LEFT JOIN team_memberships tm ON tm.team_id = t.id AND tm.user_id = $2
+         WHERE t.id = $1
+         LIMIT 1`,
+        [teamId, req.user!.id]
+      );
+      const row = ruleRes.rows[0];
+      if (row) {
+        resolvedMaxWeeklyHours = row.memberMaxWeeklyHours ?? row.defaultMaxWeeklyHours ?? null;
+        resolvedMinRestHours = row.defaultMinRestHours ?? null;
+      }
+    } catch {
+      // If config cannot be resolved, do not invent universal policy defaults.
+    }
+
     const alerts = detectShiftConflicts(
       {
         id: targetShift.id,
@@ -4403,7 +4425,10 @@ app.post('/api/teams/:teamId/swaps/:swapId/peer-respond', authenticate, enforceT
         startTime: targetShift.startTime,
         endTime: targetShift.endTime,
       },
-      cachedShifts
+      cachedShifts,
+      [],
+      [],
+      { maxWeeklyHours: resolvedMaxWeeklyHours, minRestHours: resolvedMinRestHours }
     );
     const errAlert = alerts.find((a) => a.severity === 'ERROR');
     if (errAlert) {
@@ -5016,77 +5041,274 @@ app.get('/api/me/overview', authenticate, async (req: Request, res: Response): P
   res.json({ memberships, shifts, pendingInvites });
 });
 
+function getWeekStartMondayUtc(iso: string): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) {
+    const now = new Date();
+    const utcDay = now.getUTCDay();
+    const diff = (utcDay + 6) % 7;
+    now.setUTCDate(now.getUTCDate() - diff);
+    return now.toISOString().slice(0, 10);
+  }
+  const utcDay = d.getUTCDay();
+  const diff = (utcDay + 6) % 7; // Monday=0
+  const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diff));
+  return monday.toISOString().slice(0, 10);
+}
+
+function addDaysToIsoDate(isoDate: string, days: number): string {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+async function getActiveTeamIdsForUser(userId: string, excludeTeamId: string): Promise<string[]> {
+  try {
+    const res = await primaryPool.query<{ teamId: string }>(
+      `SELECT team_id as "teamId" FROM team_memberships WHERE user_id = $1 AND membership_status = 'ACTIVE'`,
+      [userId]
+    );
+    return res.rows
+      .map((r) => r.teamId)
+      .filter((id) => typeof id === 'string' && id && id !== excludeTeamId);
+  } catch (err) {
+    throw err;
+  }
+}
+
+async function checkOrgScheduleLimitsForClaim(params: {
+  teamId: string;
+  userId: string;
+  weekStart: string;
+  weekEndExclusive: string;
+  candidateShift: { id: string; startTime: string; endTime: string };
+  existingWeekShifts: any[];
+  memberOverride: { maxWorkingDays: number | null; maxWeeklyHours: number | null };
+}): Promise<{
+  dbError?: boolean;
+  errorMessage?: string;
+  warningMessage?: string;
+  resolvedMaxWorkingDays?: number | null;
+  resolvedMaxWeeklyHours?: number | null;
+  resolvedMinRestHours?: number | null;
+}> {
+  const { teamId, userId, weekStart, candidateShift, existingWeekShifts } = params;
+  try {
+    // Source of truth: team defaults + membership override (same as Schedule Builder).
+    const ruleRes = await primaryPool.query<{
+      defaultMaxWorkingDays: number | null;
+      defaultMaxWeeklyHours: number | null;
+      defaultMinRestHours: number | null;
+      memberMaxWorkingDays: number | null;
+      memberMaxWeeklyHours: number | null;
+    }>(
+      `SELECT t.default_max_working_days as "defaultMaxWorkingDays",
+              t.default_weekly_hours_limit::float as "defaultMaxWeeklyHours",
+              t.default_min_rest_hours::float as "defaultMinRestHours",
+              tm.max_working_days as "memberMaxWorkingDays",
+              tm.max_weekly_hours::float as "memberMaxWeeklyHours"
+       FROM teams t
+       LEFT JOIN team_memberships tm ON tm.team_id = t.id AND tm.user_id = $2
+       WHERE t.id = $1
+       LIMIT 1`,
+      [teamId, userId]
+    );
+    const row = ruleRes.rows[0];
+    if (!row) return {};
+
+    const maxWorkingDays = row.memberMaxWorkingDays ?? row.defaultMaxWorkingDays;
+    const maxWeeklyHours = row.memberMaxWeeklyHours ?? row.defaultMaxWeeklyHours;
+    const minRestHours = row.defaultMinRestHours;
+
+    // If org has not configured a limit (null/invalid), do not invent a restriction.
+    const hasDaysLimit = typeof maxWorkingDays === 'number' && Number.isFinite(maxWorkingDays) && maxWorkingDays > 0;
+    const hasHoursLimit = typeof maxWeeklyHours === 'number' && Number.isFinite(maxWeeklyHours) && maxWeeklyHours > 0;
+    if (!hasDaysLimit && !hasHoursLimit) {
+      return { resolvedMaxWorkingDays: maxWorkingDays ?? null, resolvedMaxWeeklyHours: maxWeeklyHours ?? null, resolvedMinRestHours: minRestHours ?? null };
+    }
+
+    // Count assigned shifts in week (DRAFT+PUBLISHED, status != OPEN) - same as builder.
+    const weekStartMs = new Date(`${weekStart}T00:00:00Z`).getTime();
+    const shiftsForCalc = existingWeekShifts
+      .filter((s) => s && s.id !== candidateShift.id && s.status !== 'OPEN')
+      .concat([{ ...candidateShift, status: 'PUBLISHED' }]);
+
+    let totalHours = 0;
+    const workedDays = new Set<number>();
+    for (const sh of shiftsForCalc) {
+      const sMs = new Date(sh.startTime).getTime();
+      const eMs = new Date(sh.endTime).getTime();
+      if (isNaN(sMs) || isNaN(eMs) || eMs <= sMs) continue;
+      totalHours += (eMs - sMs) / 3600000;
+      const utcDayStart = Date.UTC(new Date(sh.startTime).getUTCFullYear(), new Date(sh.startTime).getUTCMonth(), new Date(sh.startTime).getUTCDate());
+      const diffDays = Math.floor((utcDayStart - weekStartMs) / 86400000);
+      if (diffDays >= 0 && diffDays <= 6) workedDays.add(diffDays);
+    }
+
+    const roundedHours = Math.round(totalHours * 10) / 10;
+    const workingDaysCount = workedDays.size;
+    const warnings: string[] = [];
+    if (hasDaysLimit && workingDaysCount > (maxWorkingDays as number)) {
+      warnings.push(`Scheduled ${workingDaysCount} days exceeds organisation max ${maxWorkingDays} days.`);
+    }
+    if (hasHoursLimit && roundedHours > (maxWeeklyHours as number)) {
+      warnings.push(`Scheduled ${roundedHours}h exceeds organisation max ${maxWeeklyHours}h.`);
+    }
+    if (warnings.length > 0) {
+      // Preserve builder semantics: max days/hours are WARNING issues, not hard blockers.
+      return {
+        warningMessage: warnings.join(' '),
+        resolvedMaxWorkingDays: maxWorkingDays ?? null,
+        resolvedMaxWeeklyHours: maxWeeklyHours ?? null,
+        resolvedMinRestHours: minRestHours ?? null,
+      };
+    }
+    return { resolvedMaxWorkingDays: maxWorkingDays ?? null, resolvedMaxWeeklyHours: maxWeeklyHours ?? null, resolvedMinRestHours: minRestHours ?? null };
+  } catch (err) {
+    console.error('[claim] schedule limit check failed', err);
+    return { dbError: true };
+  }
+}
+
 // Claim an OPEN shift from any company where the worker has ACTIVE membership
 app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res: Response): Promise<void> => {
   const { shiftId } = req.params;
   const { teamId, staffName } = req.body || {};
   const userId = req.user!.id;
-  const claimerName = staffName || req.user!.email.split('@')[0];
+  const claimerName = typeof staffName === 'string' && staffName.trim()
+    ? staffName.trim().slice(0, 120)
+    : req.user!.email.split('@')[0];
 
-  if (!teamId) {
+  if (typeof teamId !== 'string' || !teamId.trim()) {
     res.status(400).json({ error: 'teamId is required to claim an open shift.' });
     return;
   }
+  const cleanTeamId = teamId.trim();
 
-  // Enforce active membership in target team (or fallback single-team match)
-  const mems = inMemoryMembershipsByUser.get(userId) || [];
-  const hasMembership =
-    mems.some((m) => m.teamId === teamId && m.membershipStatus === 'ACTIVE') || req.user!.team_id === teamId;
+  // Environment: production claims must fail closed on DB unavailability.
+  // Demo/in-memory fallback is only allowed when explicitly enabled by trusted server config.
+  const allowInMemoryFallback = isInMemoryFallbackAllowed();
 
-  if (!hasMembership) {
-    try {
-      const dbMem = await primaryPool.query(
-        `SELECT membership_status FROM team_memberships WHERE user_id = $1 AND team_id = $2`,
-        [userId, teamId]
-      );
-      if (!dbMem.rowCount || dbMem.rows[0].membership_status !== 'ACTIVE') {
-        res.status(403).json({ error: 'Active membership in this company is required to claim open shifts.' });
-        return;
-      }
-    } catch {
-      res.status(403).json({ error: 'Active membership in this company is required to claim open shifts.' });
+  // 1) Authoritative active membership verification (no JWT team shortcut).
+  let claimerMembership: { role: string; membershipStatus: string; assignedBranch: string | null; authorizedBranches: string[] | null } | null = null;
+  try {
+    const dbMem = await primaryPool.query<{
+      role: string;
+      membershipStatus: string;
+      assignedBranch: string | null;
+      authorizedBranches: string[] | null;
+    }>(
+      `SELECT role, membership_status as "membershipStatus", assigned_branch as "assignedBranch", authorized_branches as "authorizedBranches"
+       FROM team_memberships WHERE user_id = $1 AND team_id = $2 LIMIT 1`,
+      [userId, cleanTeamId]
+    );
+    claimerMembership = dbMem.rowCount && dbMem.rows[0] ? dbMem.rows[0] : null;
+  } catch (err) {
+    console.error('[claim] membership verification failed', err);
+    if (!allowInMemoryFallback) {
+      res.status(503).json({ error: 'Database unavailable while verifying shift claim eligibility.' });
       return;
+    }
+    // Explicit dev/demo fallback only
+    const mems = inMemoryMembershipsByUser.get(userId) || [];
+    const mem = mems.find((m: any) => m.teamId === cleanTeamId && m.membershipStatus === 'ACTIVE');
+    if (mem) {
+      claimerMembership = {
+        role: mem.role,
+        membershipStatus: mem.membershipStatus,
+        assignedBranch: mem.assignedBranch ?? null,
+        authorizedBranches: mem.authorizedBranches ?? null,
+      };
     }
   }
 
-  const teamShifts = inMemoryShiftsByTeam.get(teamId) || [];
-  let target = teamShifts.find((s) => s.id === shiftId);
-  let targetBranch = target?.branch;
-  let targetStartTime: string | undefined = target?.startTime;
-  let targetEndTime: string | undefined = target?.endTime;
-
-  if (!targetBranch || !targetStartTime || !targetEndTime) {
-    try {
-      const dbShift = await withTenantPgClient(teamId, (client) =>
-        client.query(
-          `SELECT branch, start_time as "startTime", end_time as "endTime" FROM shifts WHERE id = $1 AND team_id = $2 LIMIT 1`,
-          [shiftId, teamId]
-        )
-      );
-      if (dbShift.rows[0]) {
-        targetBranch = targetBranch ?? dbShift.rows[0].branch;
-        targetStartTime = targetStartTime || new Date(dbShift.rows[0].startTime).toISOString();
-        targetEndTime = targetEndTime || new Date(dbShift.rows[0].endTime).toISOString();
-      }
-    } catch { }
+  if (!claimerMembership || claimerMembership.membershipStatus !== 'ACTIVE') {
+    res.status(403).json({ error: 'Active membership in this company is required to claim open shifts.' });
+    return;
   }
 
-  const claimerScope = await getMemberWorkplaceScope(teamId, userId);
-  if (!isBranchAllowedForScope(targetBranch, claimerScope)) {
+  // 2) Load target shift authoritatively from DB when possible.
+  let targetShift: { id: string; teamId: string; status: string; branch: string | null; startTime: string; endTime: string; roleRequired: string; assignedUserId: string | null; userId: string | null } | null = null;
+  try {
+    const dbShift = await withTenantPgClient(cleanTeamId, (client) =>
+      client.query(
+        `SELECT id, team_id as "teamId", status, branch, start_time as "startTime", end_time as "endTime",
+                role_required as "roleRequired", user_id as "userId"
+         FROM shifts WHERE id = $1 AND team_id = $2 LIMIT 1`,
+        [shiftId, cleanTeamId]
+      )
+    );
+    if (dbShift.rows[0]) {
+      const r = dbShift.rows[0];
+      targetShift = {
+        id: r.id,
+        teamId: r.teamId,
+        status: r.status,
+        branch: r.branch ?? null,
+        startTime: new Date(r.startTime).toISOString(),
+        endTime: new Date(r.endTime).toISOString(),
+        roleRequired: r.roleRequired,
+        assignedUserId: r.userId ?? null,
+        userId: r.userId ?? null,
+      };
+    }
+  } catch (err) {
+    console.error('[claim] target shift lookup failed', err);
+    if (!allowInMemoryFallback) {
+      res.status(503).json({ error: 'Database unavailable while verifying shift claim.' });
+      return;
+    }
+    const teamShifts = inMemoryShiftsByTeam.get(cleanTeamId) || [];
+    const mem = teamShifts.find((s: any) => s.id === shiftId);
+    if (mem) {
+      targetShift = {
+        id: mem.id,
+        teamId: cleanTeamId,
+        status: mem.status,
+        branch: mem.branch ?? null,
+        startTime: mem.startTime,
+        endTime: mem.endTime,
+        roleRequired: mem.roleRequired,
+        assignedUserId: mem.assignedUserId ?? mem.userId ?? null,
+        userId: mem.userId ?? mem.assignedUserId ?? null,
+      };
+    }
+  }
+
+  if (!targetShift) {
+    res.status(404).json({ error: 'Shift not found in this organisation.' });
+    return;
+  }
+  if (targetShift.status !== 'OPEN' || targetShift.assignedUserId) {
+    res.status(409).json({ error: 'This shift is no longer available to claim.', code: 'SHIFT_NOT_OPEN' });
+    return;
+  }
+
+  // 3) Workplace/branch restriction (DB-authoritative scope already loaded).
+  const claimerScope = {
+    exists: true,
+    membershipStatus: claimerMembership.membershipStatus,
+    role: claimerMembership.role,
+    assignedBranch: claimerMembership.assignedBranch,
+    authorizedBranches: claimerMembership.authorizedBranches,
+  };
+  if (!isBranchAllowedForScope(targetShift.branch, claimerScope)) {
     res.status(403).json({
-      error: `Cannot claim open shift at "${targetBranch}": employee is not authorized for that workplace.`,
+      error: `Cannot claim open shift at "${targetShift.branch}": employee is not authorized for that workplace.`,
     });
     return;
   }
 
-  if (targetStartTime && targetEndTime) {
+  // 4) Authoritative restriction checks (leave/availability/pending requests as currently required).
+  try {
     const restrictionChk = await checkShiftAssignmentRestrictions(
       {
-        teamId,
+        teamId: cleanTeamId,
         userId,
-        startTime: targetStartTime,
-        endTime: targetEndTime,
+        startTime: targetShift.startTime,
+        endTime: targetShift.endTime,
         includePendingRequests: true,
+        strictDb: !allowInMemoryFallback,
       },
       {
         getDbClientForRead,
@@ -5102,76 +5324,238 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
       });
       return;
     }
+  } catch (err) {
+    console.error('[claim] restriction check failed', err);
+    res.status(503).json({ error: 'Database unavailable while verifying availability and time-off restrictions.' });
+    return;
   }
 
-  if (target) {
-    // Check cross-company overlap against ALL shifts held by this userId (NEVER match by name)
-    const allUserShifts: any[] = [];
-    for (const [tid, list] of inMemoryShiftsByTeam.entries()) {
-      for (const item of list) {
-        if (item.assignedUserId === userId || item.userId === userId) {
-          allUserShifts.push({ ...item, teamId: tid });
+  // 5) Authoritative conflict checks (overlap/fatigue/overtime) using DB-backed shifts.
+  //    Preserve existing severities: ERROR blocks, WARNING does not.
+  try {
+    const weekStart = getWeekStartMondayUtc(targetShift.startTime);
+    const weekEndExclusive = addDaysToIsoDate(weekStart, 7);
+
+    // Load claimant's assigned shifts in target org week (DRAFT+PUBLISHED, same as builder).
+    const targetTeamShiftsRes = await withTenantPgClient(cleanTeamId, (client) =>
+      client.query(
+        `SELECT id, team_id as "teamId", user_id as "userId",
+                start_time as "startTime", end_time as "endTime", status, role_required as "roleRequired"
+         FROM shifts
+         WHERE team_id = $1
+           AND user_id = $2
+           AND status <> 'OPEN'
+           AND start_time < $3::timestamptz
+           AND end_time > $4::timestamptz`,
+        [cleanTeamId, userId, `${weekEndExclusive}T00:00:00Z`, `${weekStart}T00:00:00Z`]
+      )
+    );
+
+    const userShifts: any[] = targetTeamShiftsRes.rows.map((r: any) => ({
+      id: r.id,
+      teamId: r.teamId || cleanTeamId,
+      assignedUserId: r.userId,
+      userId: r.userId,
+      assignedStaffName: claimerName,
+      startTime: new Date(r.startTime).toISOString(),
+      endTime: new Date(r.endTime).toISOString(),
+      status: r.status,
+      roleRequired: r.roleRequired,
+    }));
+
+    // Cross-org overlap check (DB-backed, RLS-respecting, no detail leakage).
+    const otherActiveTeamIds = await getActiveTeamIdsForUser(userId, cleanTeamId);
+    for (const otherTeamId of otherActiveTeamIds) {
+      try {
+        const overlapRes = await withTenantPgClient(otherTeamId, (client) =>
+          client.query(
+            `SELECT 1
+             FROM shifts
+             WHERE team_id = $1
+               AND user_id = $2
+               AND status <> 'OPEN'
+               AND start_time < $3::timestamptz
+               AND end_time > $4::timestamptz
+             LIMIT 1`,
+            [otherTeamId, userId, targetShift.endTime, targetShift.startTime]
+          )
+        );
+        if ((overlapRes.rowCount || 0) > 0) {
+          res.status(409).json({
+            error: 'Cross-company conflict: this shift overlaps an assigned shift in another organisation.',
+            code: 'CROSS_ORG_OVERLAP',
+          });
+          return;
+        }
+      } catch (crossErr) {
+        console.error('[claim] cross-org overlap check failed', { otherTeamId, err: crossErr });
+        if (!allowInMemoryFallback) {
+          res.status(503).json({ error: 'Database unavailable while verifying cross-organisation conflicts.' });
+          return;
         }
       }
     }
+
+    const weekShifts = userShifts.filter(
+      (s) => s.startTime >= `${weekStart}T00:00:00Z` && s.startTime < `${weekEndExclusive}T00:00:00Z`
+    );
+
+    // 6) Org-configured maxWorkingDays/maxWeeklyHours (existing source of truth, WARNING semantics preserved).
+    const ruleCheck = await checkOrgScheduleLimitsForClaim({
+      teamId: cleanTeamId,
+      userId,
+      weekStart,
+      weekEndExclusive,
+      candidateShift: targetShift,
+      existingWeekShifts: weekShifts,
+      memberOverride: {
+        maxWorkingDays: null,
+        maxWeeklyHours: null,
+      },
+    });
+    if (ruleCheck.dbError) {
+      if (!allowInMemoryFallback) {
+        res.status(503).json({ error: 'Database unavailable while verifying organisation scheduling limits.' });
+        return;
+      }
+    } else if (ruleCheck.warningMessage) {
+      // Existing builder treats max days/hours as WARNING issues; preserve warning severity (do not block).
+      console.info('[claim] org schedule limit warning (non-blocking)', { userId, teamId: cleanTeamId, warning: ruleCheck.warningMessage });
+    }
+
+    // In-target-org DB-backed overlap/fatigue/overtime warnings/errors using existing detector.
+    // Overtime warning uses org-configured maxWeeklyHours only; no universal 40h default.
     const alerts = detectShiftConflicts(
       {
-        id: target.id,
+        id: targetShift.id,
         assignedUserId: userId,
         assignedStaffName: claimerName,
-        startTime: target.startTime,
-        endTime: target.endTime,
+        startTime: targetShift.startTime,
+        endTime: targetShift.endTime,
       },
-      allUserShifts
+      userShifts,
+      [],
+      [],
+      { maxWeeklyHours: ruleCheck.resolvedMaxWeeklyHours ?? null, minRestHours: ruleCheck.resolvedMinRestHours ?? null }
     );
     const errAlert = alerts.find((a) => a.severity === 'ERROR');
     if (errAlert) {
-      res.status(409).json({ error: `Cross-company conflict: ${errAlert.message}` });
+      res.status(409).json({ error: `Shift conflict: ${errAlert.message}`, code: 'SHIFT_CONFLICT' });
       return;
     }
-
-    inMemoryShiftsByTeam.set(
-      teamId,
-      teamShifts.map((s) =>
-        s.id === shiftId
-          ? { ...s, status: 'PUBLISHED', assignedUserId: userId, userId, assignedStaffName: claimerName }
-          : s
-      )
-    );
+  } catch (err) {
+    console.error('[claim] conflict validation failed', err);
+    if (!allowInMemoryFallback) {
+      res.status(503).json({ error: 'Database unavailable while verifying shift conflicts.' });
+      return;
+    }
   }
 
+  // 7) Atomic claim transaction: conditional UPDATE ... RETURNING + activity insert.
+  let claimedRow: { id: string; startTime: string; endTime: string; branch: string | null } | null = null;
   try {
-    await withTenantPgClient(teamId, async (client) => {
-      await client.query(
-        `UPDATE shifts SET user_id = $1, status = 'PUBLISHED', updated_at = NOW()
-         WHERE id = $2 AND team_id = $3 AND status = 'OPEN'`,
-        [userId, shiftId, teamId]
+    claimedRow = await withTenantPgClient(cleanTeamId, async (client) => {
+      const upd = await client.query(
+        `UPDATE shifts
+         SET user_id = $1, status = 'PUBLISHED', updated_at = NOW()
+         WHERE id = $2 AND team_id = $3 AND status = 'OPEN' AND user_id IS NULL
+         RETURNING id, start_time as "startTime", end_time as "endTime", branch`,
+        [userId, shiftId, cleanTeamId]
       );
+      if (upd.rowCount !== 1) {
+        const err: any = new Error('SHIFT_NOT_OPEN');
+        err.code = 'SHIFT_NOT_OPEN';
+        throw err;
+      }
       await client.query(
         `INSERT INTO activity_feed (id, team_id, actor_id, type, details)
          VALUES ($1, $2, $3, 'SHIFT_CLAIMED', $4)`,
         [
           crypto.randomUUID(),
-          teamId,
+          cleanTeamId,
           userId,
           JSON.stringify({ message: `${claimerName} picked up an open shift`, shiftId }),
         ]
       );
+      return {
+        id: upd.rows[0].id,
+        startTime: new Date(upd.rows[0].startTime).toISOString(),
+        endTime: new Date(upd.rows[0].endTime).toISOString(),
+        branch: upd.rows[0].branch ?? null,
+      };
     });
     await markUserWrite(userId);
   } catch (err: any) {
-    if (err?.code === '23514') {
-      res.status(403).json({ error: err.message });
+    if (err?.code === 'SHIFT_NOT_OPEN') {
+      res.status(409).json({ error: 'This shift is no longer available to claim.', code: 'SHIFT_NOT_OPEN' });
       return;
     }
+    if (err?.code === '23514') {
+      res.status(403).json({ error: err.message || 'Shift claim violates workplace or membership restrictions.' });
+      return;
+    }
+    console.error('[claim] transaction failed', err);
+    if (!allowInMemoryFallback) {
+      res.status(503).json({ error: 'Database unavailable while claiming shift. No changes were applied.' });
+      return;
+    }
+    // Explicit dev/demo fallback only: apply in-memory claim when DB transaction cannot be completed.
+    const fallbackTeamShifts = inMemoryShiftsByTeam.get(cleanTeamId) || [];
+    const fallbackIdx = fallbackTeamShifts.findIndex((s: any) => s.id === shiftId);
+    if (fallbackIdx < 0) {
+      res.status(409).json({ error: 'This shift is no longer available to claim.', code: 'SHIFT_NOT_OPEN' });
+      return;
+    }
+    const fallbackShift = fallbackTeamShifts[fallbackIdx];
+    if (fallbackShift.status !== 'OPEN' || fallbackShift.assignedUserId || fallbackShift.userId) {
+      res.status(409).json({ error: 'This shift is no longer available to claim.', code: 'SHIFT_NOT_OPEN' });
+      return;
+    }
+    const next = [...fallbackTeamShifts];
+    next[fallbackIdx] = {
+      ...fallbackShift,
+      status: 'PUBLISHED',
+      assignedUserId: userId,
+      userId,
+      assignedStaffName: claimerName,
+    };
+    inMemoryShiftsByTeam.set(cleanTeamId, next);
+    res.json({
+      success: true,
+      shiftId,
+      teamId: cleanTeamId,
+      assignedStaffName: claimerName,
+      status: 'PUBLISHED',
+      startTime: fallbackShift.startTime,
+      endTime: fallbackShift.endTime,
+      demoFallback: true,
+    });
+    return;
+  }
+
+  // 8) Update in-memory cache only after successful commit.
+  const teamShifts = inMemoryShiftsByTeam.get(cleanTeamId) || [];
+  const existingIdx = teamShifts.findIndex((s: any) => s.id === shiftId);
+  if (existingIdx >= 0) {
+    const next = [...teamShifts];
+    next[existingIdx] = {
+      ...next[existingIdx],
+      status: 'PUBLISHED',
+      assignedUserId: userId,
+      userId,
+      assignedStaffName: claimerName,
+    };
+    inMemoryShiftsByTeam.set(cleanTeamId, next);
   }
 
   res.json({
     success: true,
     shiftId,
-    teamId,
+    teamId: cleanTeamId,
     assignedStaffName: claimerName,
     status: 'PUBLISHED',
+    startTime: claimedRow?.startTime || targetShift.startTime,
+    endTime: claimedRow?.endTime || targetShift.endTime,
   });
 });
 

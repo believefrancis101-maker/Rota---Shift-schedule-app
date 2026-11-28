@@ -168,6 +168,7 @@ describe('Mobile Weekly Schedule Builder Workflows & Review Engine', () => {
 
     const res = evaluateWeeklySchedule({
       weekStart: '2026-12-07',
+      minRestHours: 11, // org-configured
       members: [
         {
           userId: 'u1',

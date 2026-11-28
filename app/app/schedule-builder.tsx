@@ -205,12 +205,12 @@ export default function WeeklyScheduleBuilderScreen() {
         scheduledHours: hrs,
         workingDaysCount: daySet.size,
         workingDayIndices: Array.from(daySet),
-        targetWorkingDays: targetD,
-        maxWorkingDays: maxD,
-        targetWeeklyHours: targetH,
-        maxWeeklyHours: maxH,
-        exceedsWorkingDays: daySet.size > maxD,
-        exceedsWeeklyHours: hrs > maxH,
+        targetWorkingDays: targetD ?? 0,
+        maxWorkingDays: maxD ?? 0,
+        targetWeeklyHours: targetH ?? 0,
+        maxWeeklyHours: maxH ?? 0,
+        exceedsWorkingDays: typeof maxD === 'number' && maxD > 0 ? daySet.size > maxD : false,
+        exceedsWeeklyHours: typeof maxH === 'number' && maxH > 0 ? hrs > maxH : false,
       };
     });
   }, [builderMemberStats, accessToken, activeMembers, weekShifts, weekDays, schedulingRules]);

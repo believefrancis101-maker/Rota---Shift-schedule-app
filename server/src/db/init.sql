@@ -19,10 +19,10 @@ CREATE TABLE IF NOT EXISTS teams (
     grace_period_end TIMESTAMPTZ,
     paystack_subscription_code VARCHAR(255),
     paystack_customer_code VARCHAR(255),
-    default_target_working_days INT NOT NULL DEFAULT 5,
-    default_max_working_days INT NOT NULL DEFAULT 5,
-    default_weekly_hours_limit NUMERIC(5,2) NOT NULL DEFAULT 40.00,
-    default_min_rest_hours NUMERIC(4,2) NOT NULL DEFAULT 11.00,
+    default_target_working_days INT,
+    default_max_working_days INT,
+    default_weekly_hours_limit NUMERIC(5,2),
+    default_min_rest_hours NUMERIC(4,2),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
