@@ -95,7 +95,23 @@ flowchart LR
 
 ### 3.3 Known follow-up gaps (verified 2026-12-05)
 
-- `membership_permission_grants` now enforces fail-closed `FORCE ROW LEVEL SECURITY` via migration `023_membership_permission_grants_force_rls.sql` (and aligned in `init.sql`), with all runtime reads/writes wrapped in `withTenantPgClient`.
+- `membership_permission_grants` enforces fail-closed `FORCE ROW LEVEL SECURITY` via migration `023_membership_permission_grants_force_rls.sql` (and aligned in `init.sql`), with all runtime reads/writes wrapped in `withTenantPgClient`.
 - `team_memberships` is **not** in the migration `005` RLS table list. Runtime queries currently filter by `team_id` / `user_id`, and cross-org authentication paths (login, Google auth, refresh token rotation, `/api/me/organizations`, `/api/me/shifts`) read across organisations by `user_id`; adding DB-level `FORCE RLS` requires a dedicated user-scoped GUC or narrow `SECURITY DEFINER` resolver design.
-- `init.sql` `workplaces` and `audit_events` runtime grants/triggers/policies are aligned with migrations `021`–`022`; migrations remain authoritative.
+- `init.sql` grants, triggers, and RLS policies for `workplaces`, `audit_events`, `membership_permission_grants`, `audit_export_jobs`, and `audit_export_dispatch_queue` are aligned with migrations `021`–`024`; migrations remain authoritative.
 - Stage 3.2 `membership_workplaces` relationships are stored, but authorization still reads legacy `assigned_branch` / `authorized_branches` text. Setting workplace relationships does not yet change access until the ID-based cutover lands.
+- Availability approval coverage consistency remains intentionally unchanged in Stage 3.3.2: `requestRoutes.ts` passes `markNeedsCoverage = false` on availability approval (unlike absence reporting); tracked separately.
+
+### 3.4 Stage 3.3.2 Domain Audit & Asynchronous Export Security (`024`)
+
+- **Transactional domain audit atomicity:** All covered domain mutations (invitations create/accept/cancel; shifts create/edit/assign/reassign/unassign/delete/open-claim; availability submit/withdraw/review; time-off submit/withdraw/request-cancellation/review; swaps create/peer-respond/review; disputes create/review) record canonical immutable `audit_events` inside the **same database transaction** (`withTenantPgClient` / `withTenantTransaction`). A failure to persist the audit event rolls back the business mutation; database errors fail closed (`503`) whenever `ALLOW_IN_MEMORY_FALLBACK` is false.
+- **Export job & dispatch queue isolation (`024_stage3_3_audit_exports_and_outbox.sql`):**
+  - `audit_export_jobs` enforces `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` keyed on `app.current_tenant_id`, forbids `DELETE` and `TRUNCATE` at privilege and trigger levels, and forbids mutation of request-identity columns (`id`, `team_id`, `requested_by_user_id`, `export_scope`, `target_user_id`, `format`, `created_at`).
+  - `audit_export_dispatch_queue` stores zero PII, filters, or file contents; it links to `audit_export_jobs(id, team_id)` via composite FK `ON DELETE RESTRICT` so least-privilege workers claim jobs with `SELECT ... FOR UPDATE SKIP LOCKED` without bypassing RLS or using superuser connections.
+- **Authorization, scope, and worker revalidation:**
+  - Export creation (`POST /api/teams/:teamId/history-exports`), listing, status, and download require active DB-authoritative `OWNER` or configured `MANAGER` membership with `REPORTS.EXPORT`. Managers are restricted to their authorized workplaces and may only view/download their own export requests (cross-user returns `403 EXPORT_ACCESS_FORBIDDEN`).
+  - Before generating an export file, the background worker revalidates the requester's current DB membership, `REPORTS.EXPORT` permission, and current workplace scope inside `withTenantPgClient(teamId, ...)`. Revoked permissions or narrowed scope fail permanently (`AUTHORIZATION_REVOKED` / `WORKPLACE_SCOPE_REVOKED`) without emitting `ACTIVITY_HISTORY_EXPORTED`.
+- **Output safety, integrity & retention:**
+  - CSV exports neutralize spreadsheet formula-injection triggers (`=`, `+`, `-`, `@`, TAB, CR) and recursively strip sensitive/secret fields (`sanitizeJsonObject`); PDF exports generate pure-Node valid PDF 1.4 documents with sanitized text.
+  - Downloads enforce authenticated access, path-traversal confinement, SHA-256 checksum verification (`X-Export-SHA256`), `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+  - Expired artifacts return `410 EXPORT_EXPIRED` and are purged from disk by `cleanupExpiredAuditExports()`, transitioning job status to `EXPIRED` with `purged_at` while preserving export history rows.
+  - `ACTIVITY_HISTORY_EXPORT_REQUESTED` is emitted atomically on job creation; `ACTIVITY_HISTORY_EXPORTED` is emitted atomically **only** on successful completion (idempotently, never on failure, and without file paths or file contents).

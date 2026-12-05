@@ -46,13 +46,13 @@ Authoritative, verified engineering reference for AI agents working in `Rota`. K
 - **Known open gaps (`SECURITY.md` §3.3):**
   - `membership_permission_grants` enforces `FORCE ROW LEVEL SECURITY` via migration `023` (aligned in `init.sql`).
   - `team_memberships` still lacks DB-level `FORCE RLS` (requires a separate cross-org auth/login/me resolver design).
-  - `server/src/db/init.sql` grants/policies for `workplaces`, `audit_events`, and `membership_permission_grants` are aligned with migrations `021`–`023`; migrations remain authoritative.
+  - `server/src/db/init.sql` grants/policies for `workplaces`, `audit_events`, `membership_permission_grants`, `audit_export_jobs`, and `audit_export_dispatch_queue` are aligned with migrations `021`–`024`; migrations remain authoritative.
 
 ---
 
 ## 5. Database Migration Rules
 
-- **Forward-only & immutable:** Applied migrations in `server/src/db/migrations/` (`002` through `023` currently) must **never** be edited, deleted, or manually reversed. Fix defects with a new numbered forward migration (`024+`).
+- **Forward-only & immutable:** Applied migrations in `server/src/db/migrations/` (`002` through `024` currently) must **never** be edited, deleted, or manually reversed. Fix defects with a new numbered forward migration (`025+`).
 - **Runner:** `npm --prefix server run db:migrate` / `npm --prefix server run db:check` (`server/src/db/migrator.ts`, advisory-locked with SHA-256 checksums in `schema_migrations`).
 - **Never reset production or dev databases** without explicit approval. Never claim a migration is applied to a target environment unless verified.
 
@@ -105,8 +105,11 @@ Development DBs (`5432/rota_primary`, `5433/rota_replica`, `5434/rota_shard2`) a
 - **Workplaces (Stage 3.2 status):**
   - *Implemented (`012`, `013`, `015`, `021` + `server/src/modules/workplaces/`):* canonical `workplaces`, `membership_workplaces` (`STAFF_PRIMARY`, `STAFF_AUTHORIZED`, `MANAGER_SCOPE`), Owner-only CRUD, deactivation-review workflow, and legacy reconciliation/quarantine API.
   - *Pending (`022+`):* `shifts.workplace_id`, workplace-scoped `weekly_staffing_requirements.workplace_id`, ID-based authorization cutover replacing legacy `assigned_branch` / `authorized_branches`, and legacy column deprecation.
+- **Audit & history exports (Stage 3.3.1 & 3.3.2 implemented):**
+  - Canonical append-only `audit_events` store (`022` + `server/src/modules/audit/auditService.ts`, `auditRoutes.ts`) with `FORCE RLS`, DB-level `UPDATE`/`DELETE`/`TRUNCATE` protection, recursive secret sanitization, personal/admin/manager-investigation history APIs, and transactional domain audit coverage across invitations, shifts, open-shift claims, availability, time-off, swaps, disputes, manager permissions, and workplace lifecycle changes.
+  - PostgreSQL-backed asynchronous CSV & PDF audit exports (`024` + `server/src/modules/audit/auditExportService.ts`): `audit_export_jobs` (`FORCE RLS`, immutable request identity, no `DELETE`/`TRUNCATE`), zero-PII `audit_export_dispatch_queue` (`FOR UPDATE SKIP LOCKED`), worker DB authorization/workplace-scope revalidation, retry/terminal-failure handling, authenticated SHA-256-verified downloads, `ACTIVITY_HISTORY_EXPORT_REQUESTED` / `ACTIVITY_HISTORY_EXPORTED` lifecycle events, and expired-artifact retention cleanup.
 - **Not started / open items:**
-  - Stage 3.3 canonical append-only `audit_events` store (`022` + `server/src/modules/audit/`) is started; async `audit_outbox`, CSV/PDF history exports, and remaining domain-event emissions remain pending (`docs/design/STAGE-3.0-MEMBER-MANAGEMENT-DESIGN-LOCK.md`).
+  - Stage 3.2 `workplace_id` cutover (`shifts.workplace_id`, workplace-scoped `weekly_staffing_requirements`, ID-based authorization cutover).
   - Stage 3.4 member suspension/reinstatement/removal lifecycle (`SUSPENDED`/`REMOVED`).
   - Availability approval coverage consistency: `requestRoutes.ts` currently passes `markNeedsCoverage = false` on availability approval (unlike absence reporting).
   - Payments Phase B (gated on Flutterwave USD sandbox evidence and `checkSeatCapacity`).
