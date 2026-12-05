@@ -1,3 +1,8 @@
+/**
+ * @deprecated Legacy Paystack webhook processing. No active route is mounted.
+ * Retained only for historical reconciliation and the signature unit test.
+ * Do not use to grant or change entitlements. Flutterwave is the sole active provider.
+ */
 import crypto from 'crypto';
 import pg from 'pg';
 

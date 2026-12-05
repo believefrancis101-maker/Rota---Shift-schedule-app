@@ -71,6 +71,10 @@ export interface SubscriptionState {
   trialStartsAt?: Date;
   trialEndsAt?: Date;
   gracePeriodEnd?: Date;
+  /** Optional current usage; active + pending counts. `seats` is limit/current seats, not usage. */
+  activeSeats?: number;
+  pendingSeats?: number;
+  occupiedSeats?: number;
 }
 
 export interface TrialEvaluation {
@@ -161,6 +165,7 @@ export function evaluateTrialStatus(
 export function calculateMonthlyCostCents(planType: PlanType, totalSeats: number): number {
   const plan = PLANS[planType];
   if (!plan) throw new Error(`Unknown plan type: ${planType}`);
+  if (!Number.isInteger(totalSeats) || totalSeats <= 0) throw new Error('Seat count must be a positive integer');
 
   if (totalSeats > plan.includedSeats) {
     if (!plan.allowsExtraSeats) {
@@ -177,11 +182,87 @@ export function assertSeatCapacityAllowed(planType: PlanType, requestedSeats: nu
   const plan = PLANS[planType];
   if (!plan) throw new Error(`Unknown plan type: ${planType}`);
 
+  if (!Number.isInteger(requestedSeats) || requestedSeats <= 0) {
+    throw new Error('Seat count must be a positive integer');
+  }
+
   if (plan.maxSeatsHardCap !== undefined && requestedSeats > plan.maxSeatsHardCap) {
     throw new Error(
       `Plan ${plan.name} has a hard limit of ${plan.maxSeatsHardCap} seats. Upgrade to Team or Business to add more staff.`
     );
   }
+}
+
+export type ScheduledDowngradePhase = 'REQUEST' | 'PERIOD_END';
+
+export interface ScheduledDowngradeSafetyInput {
+  currentPlan: PlanType;
+  currentSeats: number;
+  targetPlan: PlanType;
+  targetSeats: number;
+  activeSeats: number;
+  pendingSeats: number;
+  occupiedSeats?: number; // optional explicit occupied; defaults to active + pending
+  phase: ScheduledDowngradePhase;
+}
+
+export interface ScheduledDowngradeSafetyResult {
+  phase: ScheduledDowngradePhase;
+  ok: boolean;
+  blocked: boolean;
+  rejectAtRequest: boolean;
+  applyAtPeriodEnd: boolean;
+  keepCurrentPlan: boolean;
+  flagOwnerNotification: boolean; // owner notification required in step 5
+  notification?: 'OWNER_NOTIFICATION_REQUIRED';
+  neverRemoveMembers: true;
+  occupiedSeats: number;
+  targetSeats: number;
+  effectivePlan: PlanType;
+  effectiveSeats: number;
+  reason?: 'SEAT_LIMIT_EXCEEDS_TARGET';
+}
+
+/**
+ * Pure scheduled downgrade / seat reduction safety.
+ * Reject request if active+pending > target. At period end re-check; if still exceeded do NOT apply,
+ * keep current plan, flag owner notification (step 5), never remove members.
+ */
+export function evaluateScheduledDowngradeSafety(input: ScheduledDowngradeSafetyInput): ScheduledDowngradeSafetyResult {
+  const active = input.activeSeats;
+  const pending = input.pendingSeats;
+  if (!Number.isInteger(active) || active < 0 || !Number.isInteger(pending) || pending < 0) {
+    throw new Error('activeSeats and pendingSeats must be non-negative integers');
+  }
+  if (!Number.isInteger(input.currentSeats) || input.currentSeats <= 0 || !Number.isInteger(input.targetSeats) || input.targetSeats <= 0) {
+    throw new Error('currentSeats/targetSeats must be positive integers');
+  }
+  if (!PLANS[input.currentPlan] || !PLANS[input.targetPlan]) throw new Error('Unknown plan type');
+  if (input.occupiedSeats !== undefined && (!Number.isInteger(input.occupiedSeats) || input.occupiedSeats < 0)) {
+    throw new Error('occupiedSeats must be a non-negative integer');
+  }
+
+  const occupiedSeats = input.occupiedSeats ?? active + pending;
+  const blocked = occupiedSeats > input.targetSeats;
+  const effectivePlan = blocked ? input.currentPlan : input.targetPlan;
+  const effectiveSeats = blocked ? input.currentSeats : input.targetSeats;
+
+  return {
+    phase: input.phase,
+    ok: !blocked,
+    blocked,
+    rejectAtRequest: input.phase === 'REQUEST' && blocked,
+    applyAtPeriodEnd: input.phase === 'PERIOD_END' && !blocked,
+    keepCurrentPlan: blocked,
+    flagOwnerNotification: blocked,
+    ...(blocked ? { notification: 'OWNER_NOTIFICATION_REQUIRED' as const } : {}),
+    neverRemoveMembers: true,
+    occupiedSeats,
+    targetSeats: input.targetSeats,
+    effectivePlan,
+    effectiveSeats,
+    ...(blocked ? { reason: 'SEAT_LIMIT_EXCEEDS_TARGET' as const } : {}),
+  };
 }
 
 export function calculateProration(
@@ -220,19 +301,46 @@ export function calculateProration(
   const cycleEndMs = current.cycleEnd.getTime();
   const asOfMs = asOfDate.getTime();
 
-  if (asOfMs < cycleStartMs || asOfMs > cycleEndMs) {
-    throw new Error('Proration asOfDate must fall within the current billing cycle');
+  if (!Number.isFinite(cycleStartMs) || !Number.isFinite(cycleEndMs) || !Number.isFinite(asOfMs)) {
+    throw new Error('Invalid date');
   }
+  if (cycleEndMs <= cycleStartMs) throw new Error('cycleEnd must be after cycleStart');
 
   const MS_PER_DAY = 1000 * 60 * 60 * 24;
-  const totalCycleDays = Math.round((cycleEndMs - cycleStartMs) / MS_PER_DAY);
-  const daysElapsed = Math.floor((asOfMs - cycleStartMs) / MS_PER_DAY);
-  const daysRemaining = Math.max(0, totalCycleDays - daysElapsed);
+  const totalCycleDays = Math.max(1, Math.round((cycleEndMs - cycleStartMs) / MS_PER_DAY));
+
+  // Period is [cycleStart, cycleEnd). Change on day 1 => totalCycleDays remaining.
+  // Change on last day (any time before cycleEnd) => 1 day remaining. cycleEnd itself is outside period.
+  if (asOfMs < cycleStartMs || asOfMs >= cycleEndMs) {
+    throw new Error('Proration asOfDate must fall within the current billing cycle');
+  }
+  const daysElapsedRaw = Math.floor((asOfMs - cycleStartMs) / MS_PER_DAY);
+  const daysElapsed = Math.min(totalCycleDays - 1, Math.max(0, daysElapsedRaw));
+  const daysRemaining = Math.max(1, totalCycleDays - daysElapsed);
 
   const currentTotalMonthlyCost = calculateMonthlyCostCents(current.plan, current.seats);
   const isDowngrade = newTotalMonthlyCost < currentTotalMonthlyCost;
 
   if (isDowngrade) {
+    const hasUsageInput =
+      current.occupiedSeats !== undefined || current.activeSeats !== undefined || current.pendingSeats !== undefined;
+    if (hasUsageInput) {
+      const safety = evaluateScheduledDowngradeSafety({
+        currentPlan: current.plan,
+        currentSeats: current.seats,
+        targetPlan,
+        targetSeats,
+        activeSeats: current.activeSeats ?? 0,
+        pendingSeats: current.pendingSeats ?? 0,
+        occupiedSeats: current.occupiedSeats,
+        phase: 'REQUEST',
+      });
+      if (safety.rejectAtRequest) {
+        throw new Error(
+          `Scheduled downgrade/seat reduction rejected: current active+pending usage ${safety.occupiedSeats} exceeds target seat limit ${safety.targetSeats}; never remove members.`
+        );
+      }
+    }
     return {
       chargeTodayCents: 0,
       creditRemainingCents: 0,
