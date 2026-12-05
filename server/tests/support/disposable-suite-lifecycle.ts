@@ -11,8 +11,11 @@ import {
   type DisposablePostgresConfig,
 } from './disposable-postgres.js';
 import {
+  STABLE_DB_PORT,
   assertDbSuiteMatchesFile,
+  getDbSuiteByKey,
   resolveDbSuiteFromEnv,
+  toDbEnvironmentContext,
   type DbEnvironmentContext,
 } from './suite-identity.js';
 import {
@@ -91,6 +94,7 @@ export interface DisposableSuiteHarnessOptions {
     | 'workplaces'
     | 'membership'
     | 'legacy-reconciliation'
+    | 'availability'
     | 'core-integration'
     | 'payment-integration'
     | 'stage3-1-hardening'
@@ -152,19 +156,24 @@ export function createDisposableSuiteHarness(
 
   async function setup(testPath?: string): Promise<void> {
     const context = assertDbSuiteMatchesFile(testPath, resolveDbSuiteFromEnv());
-    assertDisposableSuiteContext(options.suiteKey, config, context);
     assertApprovedTestDatabaseUrl(process.env.TEST_DATABASE_URL, 'TEST_DATABASE_URL', context);
+
+    const disposableContext =
+      context.port === STABLE_DB_PORT && context.disposablePort === config.port
+        ? toDbEnvironmentContext(getDbSuiteByKey(options.suiteKey)!, config.port)
+        : context;
+    assertDisposableSuiteContext(options.suiteKey, config, disposableContext);
 
     cluster = await startDisposablePostgres(options.suiteKey);
     try {
       assertDisposableConnectionUrl(cluster.url, config);
-      assertApprovedMigrationTarget(cluster.url, context);
+      assertApprovedMigrationTarget(cluster.url, disposableContext);
       baseUrl = cluster.url;
 
       const adminDbUrl = withDatabaseName(cluster.url, 'postgres');
       const tempDbUrl = withDatabaseName(cluster.url, tempDb);
       assertDisposableConnectionUrl(tempDbUrl, config, tempDbPattern);
-      assertApprovedTestDatabaseUrl(tempDbUrl, 'DISPOSABLE_TEMP_DB_URL', context);
+      assertApprovedTestDatabaseUrl(tempDbUrl, 'DISPOSABLE_TEMP_DB_URL', disposableContext);
 
       adminPool = new Pool({ connectionString: adminDbUrl, max: 2, connectionTimeoutMillis: 5000 });
       await assertConnectedDatabaseIdentity(adminPool, 'postgres', DISPOSABLE_MIGRATION_USER);

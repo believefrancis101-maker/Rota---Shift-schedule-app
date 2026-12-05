@@ -2,6 +2,7 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import {
   STABLE_DB_CONTEXT,
+  STABLE_DB_PORT,
   portKind,
   type DbEnvironmentContext,
 } from './suite-identity.js';
@@ -68,10 +69,17 @@ export function assertApprovedTestDatabaseUrl(
     );
   }
 
+  const isMixedStablePrimary =
+    context.port === STABLE_DB_PORT &&
+    (context.allowedPorts as readonly string[]).includes(STABLE_DB_PORT) &&
+    label !== 'MIGRATION_DATABASE_URL' &&
+    label !== 'DISPOSABLE_TEMP_DB_URL';
+
   if (
     context.fullMigrationReplay &&
     portKind(url.port) === 'stable' &&
-    context.disposablePort
+    context.disposablePort &&
+    !isMixedStablePrimary
   ) {
     throw new Error(
       `[TEST ISOLATION] ${label} belongs to a full migration replay suite and must use disposable port ${context.disposablePort}.`

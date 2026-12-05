@@ -9,9 +9,9 @@ import {
   withTenantTransaction,
 } from '../src/config/db.js';
 import {
-  getMigrationConnectionStrings,
   runMigrationsForPool,
 } from '../src/db/migrator.js';
+import { createDisposableSuiteHarness } from './support/disposable-suite-lifecycle.js';
 import {
   detectShiftConflicts,
   doesShiftConflictWithAvailability,
@@ -41,11 +41,11 @@ async function setupOrgAndMembers(suffix: string) {
   const inv1 = await request(app)
     .post(`/api/teams/${teamId}/invites`)
     .set('Authorization', `Bearer ${ownerToken}`)
-    .send({ email: emp1Email, role: 'STAFF', fullName: `Employee One ${suffix}` });
+    .send({ email: emp1Email, role: 'STAFF', fullName: `Employee One ${suffix}`, assignedBranch: 'Main', authorizedBranches: ['Main'] });
   const inv2 = await request(app)
     .post(`/api/teams/${teamId}/invites`)
     .set('Authorization', `Bearer ${ownerToken}`)
-    .send({ email: emp2Email, role: 'STAFF', fullName: `Employee Two ${suffix}` });
+    .send({ email: emp2Email, role: 'STAFF', fullName: `Employee Two ${suffix}`, assignedBranch: 'Main', authorizedBranches: ['Main'] });
   expect(inv1.status).toBe(201);
   expect(inv2.status).toBe(201);
 
@@ -55,6 +55,7 @@ async function setupOrgAndMembers(suffix: string) {
     name: `Employee One ${suffix}`,
     accountType: 'WORKER',
     inviteCode: inv1.body.inviteCode,
+    inviteToken: inv1.body.rawToken,
   });
   const emp2Res = await request(app).post('/api/auth/signup').send({
     email: emp2Email,
@@ -62,6 +63,7 @@ async function setupOrgAndMembers(suffix: string) {
     name: `Employee Two ${suffix}`,
     accountType: 'WORKER',
     inviteCode: inv2.body.inviteCode,
+    inviteToken: inv2.body.rawToken,
   });
   expect(emp1Res.status).toBe(201);
   expect(emp2Res.status).toBe(201);
@@ -70,6 +72,7 @@ async function setupOrgAndMembers(suffix: string) {
     teamId,
     ownerId,
     ownerToken,
+    ownerEmail: `owner-${suffix}@example.com`,
     emp1Id: emp1Res.body.user.id as string,
     emp1Token: emp1Res.body.accessToken as string,
     emp2Id: emp2Res.body.user.id as string,
@@ -114,7 +117,7 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
         .send({
           roleRequired: 'Cashier',
           department: 'Front Desk',
-          startTime: '2026-12-08T09:00:00Z',
+          branch: 'Main', startTime: '2026-12-08T09:00:00Z',
           endTime: '2026-12-08T17:00:00Z',
           assignedUserId: env.emp1Id,
           status: 'PUBLISHED',
@@ -287,7 +290,7 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
         .send({
           roleRequired: 'Barista',
           department: 'Counter',
-          startTime: '2026-12-14T08:00:00Z',
+          branch: 'Main', startTime: '2026-12-14T08:00:00Z',
           endTime: '2026-12-14T16:00:00Z',
           assignedUserId: env.emp1Id,
           status: 'PUBLISHED',
@@ -301,7 +304,7 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
         .send({
           roleRequired: 'Barista',
           department: 'Counter',
-          startTime: '2026-12-16T08:00:00Z',
+          branch: 'Main', startTime: '2026-12-16T08:00:00Z',
           endTime: '2026-12-16T16:00:00Z',
           assignedUserId: env.emp1Id,
           status: 'PUBLISHED',
@@ -389,14 +392,15 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
       const dualInv = await request(app)
         .post(`/api/teams/${orgB.teamId}/invites`)
         .set('Authorization', `Bearer ${orgB.ownerToken}`)
-        .send({ email: `owner-morg-a-${orgA.teamId.slice(0, 4)}@alt.com`, role: 'STAFF' });
+        .send({ email: orgA.ownerEmail, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'] });
       expect(dualInv.status).toBe(201);
 
       const joinB = await request(app)
         .post('/api/teams/join')
         .set('Authorization', `Bearer ${orgA.ownerToken}`)
-        .send({ inviteCode: dualInv.body.inviteCode });
+        .send({ inviteCode: dualInv.body.inviteCode, inviteToken: dualInv.body.rawToken });
       expect(joinB.status).toBe(200);
+      expect(joinB.body.team.membershipStatus).toBe('ACTIVE');
 
       // Submit request as emp1 in Org B
       const orgBReq = await request(app)
@@ -459,7 +463,7 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
         .send({
           roleRequired: 'Host',
           department: 'Floor',
-          startTime: '2026-12-18T10:00:00Z',
+          branch: 'Main', startTime: '2026-12-18T10:00:00Z',
           endTime: '2026-12-18T16:00:00Z',
           status: 'OPEN',
         });
@@ -472,7 +476,7 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
         .send({
           roleRequired: 'Server',
           department: 'Floor',
-          startTime: '2026-12-19T09:00:00Z',
+          branch: 'Main', startTime: '2026-12-19T09:00:00Z',
           endTime: '2026-12-19T17:00:00Z',
           assignedUserId: env.emp1Id,
           status: 'PUBLISHED',
@@ -691,26 +695,22 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
   });
 
   it('16: migration 008 upgrades an existing pre-008 database safely preserving existing records', async () => {
-    const health = await checkDatabaseHealth();
-    if (!health.primaryConnected) return;
-
-    const baseUrl = getMigrationConnectionStrings()[0].url;
-    const adminUrl = new URL(baseUrl);
-    adminUrl.pathname = '/postgres';
-
-    const tempDbName = `rota_m008_test_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-    const adminPool = new pg.Pool({ connectionString: adminUrl.toString() });
-    let tempPool: pg.Pool | null = null;
+    const harness = createDisposableSuiteHarness({
+      suiteKey: 'availability',
+      tempDbPrefix: 'rota_test_m008',
+    });
 
     try {
-      await adminPool.query(`CREATE DATABASE ${tempDbName}`);
-      const tempUrl = new URL(baseUrl);
-      tempUrl.pathname = `/${tempDbName}`;
-      tempPool = new pg.Pool({ connectionString: tempUrl.toString() });
+      await harness.setup(expect.getState().testPath);
+      const tempPool = harness.requireDb();
 
-      // Ensure app role exists or apply migrations
-      const mRes = await runMigrationsForPool(tempPool);
-      expect(mRes.applied).toContain('008_availability_timeoff_absences_approvals.sql');
+      // Confirm 008 was applied during full disposable replay and is idempotent on rerun
+      const migRow = await tempPool.query(
+        `SELECT version FROM schema_migrations WHERE version = '008_availability_timeoff_absences_approvals.sql'`
+      );
+      expect(migRow.rowCount).toBe(1);
+      const rerun = await runMigrationsForPool(tempPool);
+      expect(rerun.skipped).toContain('008_availability_timeoff_absences_approvals.sql');
 
       // Verify all new tables & columns exist and have strict RLS
       const tablesRes = await tempPool.query(
@@ -730,13 +730,7 @@ describe('Availability, Time-Off, Emergency Absences & Manager Approval Workflow
       );
       expect(colCheck.rowCount).toBe(3);
     } finally {
-      if (tempPool) await tempPool.end();
-      await adminPool.query(
-        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-        [tempDbName]
-      );
-      await adminPool.query(`DROP DATABASE IF EXISTS ${tempDbName}`);
-      await adminPool.end();
+      await harness.teardown();
     }
-  });
+  }, 180000);
 });

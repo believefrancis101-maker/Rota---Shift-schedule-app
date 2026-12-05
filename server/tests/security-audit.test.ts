@@ -23,23 +23,62 @@ import {
   getMigrationStatus,
   getMigrationConnectionStrings,
 } from '../src/db/migrator.js';
+import { assertApprovedTestDatabaseUrl } from './support/test-env-guard.js';
 
 describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integrity Audit', () => {
-  it('1. verifies ordinary runtime pool is NOT superuser and production guard blocks superuser/pending migrations', async () => {
+  it('1. verifies ordinary runtime pool (rota_test_user) and rota_app_user are NOT superuser/BYPASSRLS and production guard blocks superuser/pending migrations', async () => {
     const health = await checkDatabaseHealth();
     if (!health.primaryConnected) return;
 
+    const approvedUrl = new URL(assertApprovedTestDatabaseUrl(process.env.TEST_DATABASE_URL));
+    expect(approvedUrl.username).toBe('rota_test_user');
+
     expect(health.role).toBeDefined();
-    expect(health.role?.name).toBe('rota_app_user');
+    expect(health.role?.name).toBe('rota_test_user');
     expect(health.role?.isSuperuser).toBe(false);
     expect(health.role?.bypassRls).toBe(false);
 
-    // Runtime app role must NOT be allowed to tamper with schema_migrations
-    await expect(
-      primaryPool.query(
-        `INSERT INTO schema_migrations (version, checksum) VALUES ('999_tamper.sql', 'deadbeef')`
-      )
-    ).rejects.toThrow(/permission denied/i);
+    // Both rota_test_user (isolated test pool role) and rota_app_user (runtime app role)
+    // must exist as non-superuser, non-BYPASSRLS login roles.
+    const roleAudit = await primaryPool.query<{
+      rolname: string;
+      rolcanlogin: boolean;
+      rolsuper: boolean;
+      rolbypassrls: boolean;
+    }>(
+      `SELECT rolname, rolcanlogin, rolsuper, rolbypassrls
+       FROM pg_roles
+       WHERE rolname IN ('rota_test_user', 'rota_app_user')
+       ORDER BY rolname`
+    );
+    expect(roleAudit.rows.map((r) => r.rolname)).toEqual([
+      'rota_app_user',
+      'rota_test_user',
+    ]);
+    for (const r of roleAudit.rows) {
+      expect(r.rolcanlogin, `${r.rolname} must allow LOGIN`).toBe(true);
+      expect(r.rolsuper, `${r.rolname} must NOT be superuser`).toBe(false);
+      expect(r.rolbypassrls, `${r.rolname} must NOT have BYPASSRLS`).toBe(false);
+    }
+
+    // Runtime app role (rota_app_user) must NOT be allowed to tamper with schema_migrations
+    const appRoleClient = await primaryPool.connect();
+    try {
+      await appRoleClient.query('BEGIN');
+      await appRoleClient.query('SET LOCAL ROLE rota_app_user');
+      const activeAppRole = await appRoleClient.query<{ current_user: string }>(
+        `SELECT current_user`
+      );
+      expect(activeAppRole.rows[0]?.current_user).toBe('rota_app_user');
+      await expect(
+        appRoleClient.query(
+          `INSERT INTO schema_migrations (version, checksum) VALUES ('999_tamper.sql', 'deadbeef')`
+        )
+      ).rejects.toThrow(/permission denied/i);
+    } finally {
+      await appRoleClient.query('ROLLBACK').catch(() => {});
+      appRoleClient.release();
+    }
 
     // Ensure production guard blocks startup if superuser role is active or pending migrations exist
     const prevEnv = process.env.NODE_ENV;
@@ -47,9 +86,10 @@ describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integ
     try {
       process.env.NODE_ENV = 'production';
       delete process.env.ALLOW_SUPERUSER_DB;
-      // With rota_app_user + zero pending migrations, readiness passes
+      // With non-superuser rota_test_user + zero pending migrations, readiness passes
       const prodCheck = await assertDatabaseReady();
       expect(prodCheck.role?.isSuperuser).toBe(false);
+      expect(prodCheck.role?.bypassRls).toBe(false);
     } finally {
       process.env.NODE_ENV = prevEnv;
       if (prevAllowSuper === undefined) delete process.env.ALLOW_SUPERUSER_DB;
@@ -79,23 +119,38 @@ describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integ
       .send({ departments: [{ name: 'Ikeja Branch', category: 'Branches' }] });
 
     try {
-      // 2. Attempting RESET ROLE inside tx still drops back to rota_app_user (NOSUPERUSER, NOBYPASSRLS)
+      // 2. Attempting RESET ROLE (rota_test_user) and SET LOCAL ROLE rota_app_user
+      // both stay non-superuser / non-BYPASSRLS and fail closed on RLS without tenant context.
       const client = await primaryPool.connect();
       try {
         await client.query('BEGIN');
         await client.query('RESET ROLE');
         const roleNow = await client.query(`SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`);
+        expect(roleNow.rows[0].current_user).toBe('rota_test_user');
         expect(roleNow.rows[0].rolsuper).toBe(false);
         expect(roleNow.rows[0].rolbypassrls).toBe(false);
-        // 3. Missing tenant context fails closed (0 rows)
+        // 3. Missing tenant context fails closed (0 rows) under rota_test_user
         const noCtxDepts = await client.query(`SELECT id, team_id, name FROM departments`);
         expect(noCtxDepts.rowCount).toBe(0);
         const noCtxShifts = await client.query(`SELECT id FROM shifts`);
         expect(noCtxShifts.rowCount).toBe(0);
         const noCtxInvites = await client.query(`SELECT id FROM team_invitations`);
         expect(noCtxInvites.rowCount).toBe(0);
-        await client.query('ROLLBACK');
+
+        // Verify identical fail-closed RLS enforcement under runtime role rota_app_user
+        await client.query('SET LOCAL ROLE rota_app_user');
+        const appRoleNow = await client.query(`SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`);
+        expect(appRoleNow.rows[0].current_user).toBe('rota_app_user');
+        expect(appRoleNow.rows[0].rolsuper).toBe(false);
+        expect(appRoleNow.rows[0].rolbypassrls).toBe(false);
+        const noCtxDeptsApp = await client.query(`SELECT id, team_id, name FROM departments`);
+        expect(noCtxDeptsApp.rowCount).toBe(0);
+        const noCtxShiftsApp = await client.query(`SELECT id FROM shifts`);
+        expect(noCtxShiftsApp.rowCount).toBe(0);
+        const noCtxInvitesApp = await client.query(`SELECT id FROM team_invitations`);
+        expect(noCtxInvitesApp.rowCount).toBe(0);
       } finally {
+        await client.query('ROLLBACK').catch(() => {});
         client.release();
       }
 
@@ -200,6 +255,7 @@ describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integ
       name: 'Tunde Ikeja',
       accountType: 'WORKER',
       inviteCode: inviteRes.body.inviteCode,
+      inviteToken: inviteRes.body.rawToken,
     });
     expect(staffSignup.status).toBe(201);
     const staffUserId = staffSignup.body.user.id as string;
@@ -348,10 +404,7 @@ describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integ
     if (!health.primaryConnected) return;
 
     const singleConnPool = new pg.Pool({
-      connectionString:
-        process.env.DATABASE_APP_URL ||
-        process.env.DATABASE_PRIMARY_URL ||
-        'postgresql://rota_app_user:rota_app_password@localhost:5432/rota_primary',
+      connectionString: assertApprovedTestDatabaseUrl(process.env.TEST_DATABASE_URL),
       max: 1,
     });
     const adminPool = new pg.Pool({ connectionString: getMigrationConnectionStrings()[0].url, max: 1 });
@@ -360,9 +413,14 @@ describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integ
 
     try {
       await adminPool.query(`INSERT INTO teams (id, name) VALUES ($1, 'Pool Leak A'), ($2, 'Pool Leak B')`, [teamA, teamB]);
-      await adminPool.query(
-        `INSERT INTO departments (id, team_id, name, category, sort_order) VALUES ($1, $2, 'A-Only', 'Branches', 0)`,
-        [crypto.randomUUID(), teamA]
+      await withTenantPgClient(
+        teamA,
+        (client) =>
+          client.query(
+            `INSERT INTO departments (id, team_id, name, category, sort_order) VALUES ($1, $2, 'A-Only', 'Branches', 0)`,
+            [crypto.randomUUID(), teamA]
+          ),
+        adminPool
       );
 
       // Tx 1 sets Team A context cleanly
@@ -393,6 +451,11 @@ describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integ
       const leakedDepts = await singleConnPool.query(`SELECT id FROM departments`);
       expect(leakedDepts.rowCount).toBe(0);
     } finally {
+      await withTenantPgClient(
+        teamA,
+        (client) => client.query(`DELETE FROM departments WHERE team_id = $1`, [teamA]),
+        adminPool
+      ).catch(() => {});
       await adminPool.query(`DELETE FROM teams WHERE id IN ($1, $2)`, [teamA, teamB]).catch(() => {});
       await adminPool.end();
       await singleConnPool.end();
@@ -412,7 +475,13 @@ describe('Stage 2 Database Security, Role Least-Privilege, RLS & Workplace Integ
       const roleCheck = await pool.query(
         `SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`
       );
-      expect(roleCheck.rows[0].rolname, `${label} must use rota_app_user`).toBe('rota_app_user');
+      const expectedNodeRoles = process.env.TEST_DATABASE_URL
+        ? ['rota_test_user', 'rota_app_user']
+        : ['rota_app_user'];
+      expect(
+        expectedNodeRoles,
+        `${label} must use ${expectedNodeRoles.join(' or ')}`
+      ).toContain(roleCheck.rows[0].rolname);
       expect(roleCheck.rows[0].rolsuper).toBe(false);
       expect(roleCheck.rows[0].rolbypassrls).toBe(false);
 
