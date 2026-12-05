@@ -650,10 +650,12 @@ describe('Stage 3.1 Authorization & Invitation Hardening (Disposable PG 16 Port 
     const mgrToken = acceptRes.body.accessToken as string;
     const mgrMembershipId = acceptRes.body.user.membershipId as string;
 
-    const memGrants = await pool.query<{ permission_id: string }>(
-      `SELECT permission_id FROM membership_permission_grants
-       WHERE team_id = $1 AND membership_id = $2 ORDER BY permission_id ASC`,
-      [org.teamId, mgrMembershipId]
+    const memGrants = await withTenantPgClient(org.teamId, (client) =>
+      client.query<{ permission_id: string }>(
+        `SELECT permission_id FROM membership_permission_grants
+         WHERE team_id = $1 AND membership_id = $2 ORDER BY permission_id ASC`,
+        [org.teamId, mgrMembershipId]
+      )
     );
     expect(memGrants.rows.map((r) => r.permission_id)).toEqual(['ORG.MEMBERS.VIEW', 'SCHED.SHIFTS.VIEW']);
 

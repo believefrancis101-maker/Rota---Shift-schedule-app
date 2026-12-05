@@ -1,4 +1,4 @@
-﻿import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import crypto from 'node:crypto';
 import {
   normalizeBranchList,
@@ -464,7 +464,12 @@ describe('Stage 3.1 Step 1 - absence management resource authorization (PD-3.0-0
     expect(deniedSurulere.status).toBe(403);
     expect(['WORKPLACE_FORBIDDEN', 'WORKPLACE_SCOPE_UNVERIFIABLE']).toContain(deniedSurulere.body?.code);
 
-    await primaryPool.query(`DELETE FROM membership_permission_grants WHERE team_id=$1 AND membership_id IN (SELECT id FROM team_memberships WHERE team_id=$1 AND user_id=$2)`, [teamA, mgrId]);
+    await withTenantPgClient(teamA, (client) =>
+      client.query(
+        `DELETE FROM membership_permission_grants WHERE team_id=$1 AND membership_id IN (SELECT id FROM team_memberships WHERE team_id=$1 AND user_id=$2)`,
+        [teamA, mgrId]
+      )
+    );
     await primaryPool.query(`UPDATE team_memberships SET manager_permissions_configured=true WHERE team_id=$1 AND user_id=$2`, [teamA, mgrId]);
     const absIkeja2 = await insertAbsence({ teamId: teamA, userId: staffId, shiftId: ikejaShiftId, date: '2026-12-22' });
     const deniedNoPerm = await request(app)
@@ -478,7 +483,12 @@ describe('Stage 3.1 Step 1 - absence management resource authorization (PD-3.0-0
       .send({ permissions: ['ATTENDANCE.MANAGE'] });
 
     await primaryPool.query(`UPDATE team_memberships SET manager_permissions_configured=false WHERE team_id=$1 AND user_id=$2`, [teamA, mgrId]);
-    await primaryPool.query(`DELETE FROM membership_permission_grants WHERE team_id=$1 AND membership_id IN (SELECT id FROM team_memberships WHERE team_id=$1 AND user_id=$2)`, [teamA, mgrId]);
+    await withTenantPgClient(teamA, (client) =>
+      client.query(
+        `DELETE FROM membership_permission_grants WHERE team_id=$1 AND membership_id IN (SELECT id FROM team_memberships WHERE team_id=$1 AND user_id=$2)`,
+        [teamA, mgrId]
+      )
+    );
     const absIkeja3 = await insertAbsence({ teamId: teamA, userId: staffId, shiftId: ikejaShiftId, date: '2026-12-23' });
     const deniedUnconfigured = await request(app)
       .post(`/api/teams/${teamA}/absences/${absIkeja3}/manage`)

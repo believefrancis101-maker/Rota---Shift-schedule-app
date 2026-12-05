@@ -228,6 +228,27 @@ CREATE TABLE IF NOT EXISTS membership_permission_grants (
 CREATE INDEX IF NOT EXISTS idx_membership_permission_grants_team_membership ON membership_permission_grants (team_id, membership_id);
 CREATE INDEX IF NOT EXISTS idx_membership_permission_grants_team_permission ON membership_permission_grants (team_id, permission_id);
 
+ALTER TABLE membership_permission_grants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE membership_permission_grants FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS rota_tenant_isolation ON membership_permission_grants;
+CREATE POLICY rota_tenant_isolation ON membership_permission_grants
+  USING ((team_id)::text = NULLIF(current_setting('app.current_tenant_id', true), ''))
+  WITH CHECK ((team_id)::text = NULLIF(current_setting('app.current_tenant_id', true), ''));
+
+REVOKE ALL ON TABLE membership_permission_grants FROM PUBLIC;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rota_app') THEN
+    EXECUTE 'REVOKE TRUNCATE ON TABLE membership_permission_grants FROM rota_app';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE membership_permission_grants TO rota_app';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rota_app_user') THEN
+    EXECUTE 'REVOKE TRUNCATE ON TABLE membership_permission_grants FROM rota_app_user';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE membership_permission_grants TO rota_app_user';
+  END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     id VARCHAR(36) PRIMARY KEY,
     user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,

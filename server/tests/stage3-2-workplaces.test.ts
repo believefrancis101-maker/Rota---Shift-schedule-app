@@ -447,9 +447,11 @@ describe('Stage 3.2.1 Workplace Core Implementation (Disposable PG 16 Port 5443)
     expect(activePrimariesRes.rows[0].cnt).toBe(1);
 
     // Manager permissions remain unchanged (no extra grants added)
-    const grantsRes = await pool.query<{ permission_id: string }>(
-      `SELECT permission_id FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2`,
-      [orgA.teamId, mgr.membershipId]
+    const grantsRes = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query<{ permission_id: string }>(
+        `SELECT permission_id FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2`,
+        [orgA.teamId, mgr.membershipId]
+      )
     );
     expect(grantsRes.rows.map((r) => r.permission_id)).toEqual(['SCHED.SHIFTS.VIEW']);
   });

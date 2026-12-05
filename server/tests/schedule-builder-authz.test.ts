@@ -316,7 +316,12 @@ describe('Schedule Builder manager authorisation (DB-backed integration)', () =>
 
       // Unconfigured manager denied
       await primaryPool.query(`UPDATE team_memberships SET manager_permissions_configured=false, updated_at=NOW() WHERE team_id=$1 AND user_id=$2`, [owner.teamId, manager.userId]);
-      await primaryPool.query(`DELETE FROM membership_permission_grants WHERE team_id=$1 AND membership_id IN (SELECT id FROM team_memberships WHERE team_id=$1 AND user_id=$2)`, [owner.teamId, manager.userId]);
+      await withTenantPgClient(owner.teamId, (client) =>
+        client.query(
+          `DELETE FROM membership_permission_grants WHERE team_id=$1 AND membership_id IN (SELECT id FROM team_memberships WHERE team_id=$1 AND user_id=$2)`,
+          [owner.teamId, manager.userId]
+        )
+      );
       const unconfigured = await request(app)
         .put(`/api/teams/${owner.teamId}/schedule-builder/requirements`)
         .set('Authorization', `Bearer ${manager.token}`)

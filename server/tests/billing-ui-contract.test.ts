@@ -1167,7 +1167,8 @@ describe('A3 Billing UI Role Resolution & Proration Contract', () => {
         'utf8'
       );
       expect(serverIndexSrc).toContain("'/api/auth/switch-organization'");
-      expect(serverIndexSrc).toContain('authorizeActiveOrgMembership(primaryPool, targetTeamId, req.user!.id)');
+      expect(serverIndexSrc).toContain('withTenantPgClient(targetTeamId');
+      expect(serverIndexSrc).toContain('authorizeActiveOrgMembership(client, targetTeamId, req.user!.id)');
       expect(authzSrc).toContain("m.membershipStatus !== 'ACTIVE'");
 
       const user: User = {

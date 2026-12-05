@@ -178,7 +178,20 @@ const requireOrgAccess = (opts?: { allowedRoles?: Array<'OWNER' | 'MANAGER' | 'S
     const teamId = String(req.params.teamId || req.body?.team_id || req.query.team_id || '').trim();
     if (!teamId) { res.status(403).json({ error: 'Organisation scope is required.', code: 'TENANT_MISMATCH' }); return; }
     if (teamId !== req.user.team_id) { res.status(403).json({ error: 'Tenant isolation violation: Cross-tenant data access is strictly forbidden', code: 'TENANT_MISMATCH' }); return; }
-    let auth = await authorizeActiveOrgMembership(primaryPool, teamId, req.user.id, opts as any);
+    let auth: Awaited<ReturnType<typeof authorizeActiveOrgMembership>>;
+    try {
+      auth = await withTenantPgClient(teamId, (client) =>
+        authorizeActiveOrgMembership(client, teamId, req.user!.id, opts as any)
+      );
+    } catch (err: any) {
+      auth = {
+        ok: false,
+        status: 503,
+        error: 'Database unavailable while verifying organization authorization.',
+        code: 'DB_UNAVAILABLE',
+        details: { reason: err instanceof Error ? err.message : String(err || 'unknown') },
+      };
+    }
     if (!auth.ok && auth.code === 'DB_UNAVAILABLE' && isInMemoryFallbackAllowed()) {
       const mems = inMemoryMembershipsByUser.get(req.user.id) || [];
       const m = mems.find((x: any) => x.teamId === teamId);
@@ -1968,7 +1981,20 @@ app.post('/api/auth/switch-organization', authenticate, async (req: Request, res
   let resolvedStatus: string | undefined;
   let resolvedMembershipId: string | undefined;
 
-  const auth = await authorizeActiveOrgMembership(primaryPool, targetTeamId, req.user!.id);
+  let auth: Awaited<ReturnType<typeof authorizeActiveOrgMembership>>;
+  try {
+    auth = await withTenantPgClient(targetTeamId, (client) =>
+      authorizeActiveOrgMembership(client, targetTeamId, req.user!.id)
+    );
+  } catch (err: any) {
+    auth = {
+      ok: false,
+      status: 503,
+      error: 'Database unavailable while verifying organization authorization.',
+      code: 'DB_UNAVAILABLE',
+      details: { reason: err instanceof Error ? err.message : String(err || 'unknown') },
+    };
+  }
   if (!auth.ok) {
     if (auth.code === 'DB_UNAVAILABLE' && isInMemoryFallbackAllowed()) {
       const mems = inMemoryMembershipsByUser.get(req.user!.id) || [];
@@ -4434,31 +4460,37 @@ app.get('/api/teams/:teamId/permissions/catalogue', authenticate, enforceTenantI
 app.get('/api/teams/:teamId/members/:userId/manager-permissions', authenticate, enforceTenantIsolation, requireOrgAccess({ allowedRoles: ['OWNER'] }), async (req: Request, res: Response): Promise<void> => {
   const { teamId, userId } = req.params;
   try {
-    const mRes = await primaryPool.query(
-      `SELECT id, role, membership_status, manager_permissions_configured, manager_permissions_configured_at, manager_permissions_configured_by, assigned_branch, authorized_branches
-       FROM team_memberships WHERE team_id = $1 AND user_id = $2 LIMIT 1`,
-      [teamId, userId]
-    );
-    if ((mRes.rowCount ?? 0) === 0) { res.status(404).json({ error: 'Membership not found.' }); return; }
-    const m = mRes.rows[0];
-    if (String(m.role).toUpperCase() !== 'MANAGER') { res.status(400).json({ error: 'Target member is not a Manager.' }); return; }
-    if (String(m.membership_status).toUpperCase() !== 'ACTIVE') { res.status(409).json({ error: 'Target Manager membership is not active.' }); return; }
-    const pRes = await primaryPool.query(
-      `SELECT permission_id FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2 ORDER BY permission_id ASC`,
-      [teamId, String(m.id)]
-    );
-    res.json({
-      teamId,
-      userId,
-      membershipId: String(m.id),
-      role: 'MANAGER',
-      managerPermissionsConfigured: m.manager_permissions_configured === true,
-      managerPermissionsConfiguredAt: m.manager_permissions_configured_at || null,
-      managerPermissionsConfiguredBy: m.manager_permissions_configured_by || null,
-      assignedBranch: m.assigned_branch ?? null,
-      authorizedBranches: Array.isArray(m.authorized_branches) ? m.authorized_branches : [],
-      permissions: pRes.rows.map((r: any) => String(r.permission_id)).filter((id: string) => MANAGER_PERMISSION_IDS.has(id)),
+    const result = await withTenantPgClient(teamId, async (client) => {
+      const mRes = await client.query(
+        `SELECT id, role, membership_status, manager_permissions_configured, manager_permissions_configured_at, manager_permissions_configured_by, assigned_branch, authorized_branches
+         FROM team_memberships WHERE team_id = $1 AND user_id = $2 LIMIT 1`,
+        [teamId, userId]
+      );
+      if ((mRes.rowCount ?? 0) === 0) return { status: 404 as const, body: { error: 'Membership not found.' } };
+      const m = mRes.rows[0];
+      if (String(m.role).toUpperCase() !== 'MANAGER') return { status: 400 as const, body: { error: 'Target member is not a Manager.' } };
+      if (String(m.membership_status).toUpperCase() !== 'ACTIVE') return { status: 409 as const, body: { error: 'Target Manager membership is not active.' } };
+      const pRes = await client.query(
+        `SELECT permission_id FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2 ORDER BY permission_id ASC`,
+        [teamId, String(m.id)]
+      );
+      return {
+        status: 200 as const,
+        body: {
+          teamId,
+          userId,
+          membershipId: String(m.id),
+          role: 'MANAGER',
+          managerPermissionsConfigured: m.manager_permissions_configured === true,
+          managerPermissionsConfiguredAt: m.manager_permissions_configured_at || null,
+          managerPermissionsConfiguredBy: m.manager_permissions_configured_by || null,
+          assignedBranch: m.assigned_branch ?? null,
+          authorizedBranches: Array.isArray(m.authorized_branches) ? m.authorized_branches : [],
+          permissions: pRes.rows.map((r: any) => String(r.permission_id)).filter((id: string) => MANAGER_PERMISSION_IDS.has(id)),
+        },
+      };
     });
+    res.status(result.status).json(result.body);
   } catch (err: any) {
     console.error('GET manager-permissions failed:', err?.message || err);
     res.status(503).json({ error: 'Database unavailable while loading manager permissions.', code: 'DB_UNAVAILABLE' });

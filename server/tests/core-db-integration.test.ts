@@ -413,30 +413,105 @@ describe('A4.4 Core PostgreSQL Integration Suite (Disposable Port 5439)', () => 
       label: 'staff-main',
     });
 
-    await pool.query(
-      `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, granted_by)
-       VALUES ($1, $2, $3, 'SCHED.SHIFTS.CREATE', $4)`,
-      [crypto.randomUUID(), org.teamId, configuredMgr.membershipId, org.ownerId]
+    await withTenantPgClient(
+      org.teamId,
+      (client) =>
+        client.query(
+          `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, granted_by)
+           VALUES ($1, $2, $3, 'SCHED.SHIFTS.CREATE', $4)`,
+          [crypto.randomUUID(), org.teamId, configuredMgr.membershipId, org.ownerId]
+        ),
+      pool
     );
 
-    const unconfDenied = await authorizeActiveOrgMembership(pool, org.teamId, unconfiguredMgr.userId, {
-      allowedRoles: ['OWNER', 'MANAGER'],
-      requiredPermissions: ['SCHED.SHIFTS.CREATE'],
-    });
+    // Migration 023: verify FORCE RLS & fail-closed cross-tenant isolation on membership_permission_grants
+    const mpgRls = await pool.query(
+      `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'membership_permission_grants'`
+    );
+    expect(mpgRls.rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+    for (const roleName of ['rota_app', 'rota_app_user']) {
+      const priv = await pool.query(
+        `SELECT
+           has_table_privilege($1, 'public.membership_permission_grants', 'SELECT') AS can_select,
+           has_table_privilege($1, 'public.membership_permission_grants', 'INSERT') AS can_insert,
+           has_table_privilege($1, 'public.membership_permission_grants', 'UPDATE') AS can_update,
+           has_table_privilege($1, 'public.membership_permission_grants', 'DELETE') AS can_delete,
+           has_table_privilege($1, 'public.membership_permission_grants', 'TRUNCATE') AS can_truncate`,
+        [roleName]
+      );
+      expect(priv.rows[0]).toEqual({
+        can_select: true,
+        can_insert: true,
+        can_update: true,
+        can_delete: true,
+        can_truncate: false,
+      });
+    }
+    const rlsClient = await pool.connect();
+    try {
+      await rlsClient.query('BEGIN');
+      await rlsClient.query('SET LOCAL ROLE rota_app_user');
+      const noCtxGrants = await rlsClient.query(`SELECT id FROM membership_permission_grants`);
+      expect(noCtxGrants.rowCount).toBe(0);
+      await expect(
+        rlsClient.query(
+          `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id)
+           VALUES ($1, $2, $3, 'SCHED.SHIFTS.VIEW')`,
+          [crypto.randomUUID(), org.teamId, configuredMgr.membershipId]
+        )
+      ).rejects.toMatchObject({ code: '42501' });
+      await rlsClient.query('ROLLBACK');
+
+      await rlsClient.query('BEGIN');
+      await rlsClient.query('SET LOCAL ROLE rota_app_user');
+      await rlsClient.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [crypto.randomUUID()]);
+      const wrongTenantGrants = await rlsClient.query(`SELECT id FROM membership_permission_grants`);
+      expect(wrongTenantGrants.rowCount).toBe(0);
+      await expect(
+        rlsClient.query(
+          `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id)
+           VALUES ($1, $2, $3, 'SCHED.SHIFTS.VIEW')`,
+          [crypto.randomUUID(), org.teamId, configuredMgr.membershipId]
+        )
+      ).rejects.toMatchObject({ code: '42501' });
+      await rlsClient.query('ROLLBACK');
+    } finally {
+      rlsClient.release();
+    }
+
+    const unconfDenied = await withTenantPgClient(
+      org.teamId,
+      (client) =>
+        authorizeActiveOrgMembership(client, org.teamId, unconfiguredMgr.userId, {
+          allowedRoles: ['OWNER', 'MANAGER'],
+          requiredPermissions: ['SCHED.SHIFTS.CREATE'],
+        }),
+      pool
+    );
     expect(unconfDenied.ok).toBe(false);
     if (!unconfDenied.ok) expect(unconfDenied.code).toBe('MANAGER_NOT_CONFIGURED');
 
-    const confAllowed = await authorizeActiveOrgMembership(pool, org.teamId, configuredMgr.userId, {
-      allowedRoles: ['OWNER', 'MANAGER'],
-      requiredPermissions: ['SCHED.SHIFTS.CREATE'],
-    });
+    const confAllowed = await withTenantPgClient(
+      org.teamId,
+      (client) =>
+        authorizeActiveOrgMembership(client, org.teamId, configuredMgr.userId, {
+          allowedRoles: ['OWNER', 'MANAGER'],
+          requiredPermissions: ['SCHED.SHIFTS.CREATE'],
+        }),
+      pool
+    );
     expect(confAllowed.ok).toBe(true);
     if (confAllowed.ok) expect(confAllowed.value.isOrgWide).toBe(false);
 
-    const confMissingPerm = await authorizeActiveOrgMembership(pool, org.teamId, configuredMgr.userId, {
-      allowedRoles: ['OWNER', 'MANAGER'],
-      requiredPermissions: ['SCHED.SHIFTS.DELETE'],
-    });
+    const confMissingPerm = await withTenantPgClient(
+      org.teamId,
+      (client) =>
+        authorizeActiveOrgMembership(client, org.teamId, configuredMgr.userId, {
+          allowedRoles: ['OWNER', 'MANAGER'],
+          requiredPermissions: ['SCHED.SHIFTS.DELETE'],
+        }),
+      pool
+    );
     expect(confMissingPerm.ok).toBe(false);
     if (!confMissingPerm.ok) expect(confMissingPerm.code).toBe('PERMISSION_REQUIRED');
 
@@ -507,10 +582,15 @@ describe('A4.4 Core PostgreSQL Integration Suite (Disposable Port 5439)', () => 
       await conn2UpdatePromise;
       expect(conn2Finished).toBe(true);
 
-      const afterRevoke = await authorizeActiveOrgMembership(pool, org.teamId, configuredMgr.userId, {
-        allowedRoles: ['OWNER', 'MANAGER'],
-        requiredPermissions: ['SCHED.SHIFTS.CREATE'],
-      });
+      const afterRevoke = await withTenantPgClient(
+        org.teamId,
+        (client) =>
+          authorizeActiveOrgMembership(client, org.teamId, configuredMgr.userId, {
+            allowedRoles: ['OWNER', 'MANAGER'],
+            requiredPermissions: ['SCHED.SHIFTS.CREATE'],
+          }),
+        pool
+      );
       expect(afterRevoke.ok).toBe(false);
       if (!afterRevoke.ok) expect(afterRevoke.code).toBe('MANAGER_NOT_CONFIGURED');
     } finally {
@@ -802,10 +882,15 @@ describe('A4.4 Core PostgreSQL Integration Suite (Disposable Port 5439)', () => 
       pool
     );
 
-    await pool.query(
-      `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, granted_by)
-       VALUES ($1, $2, $3, 'SCHED.SHIFTS.CREATE', $4)`,
-      [grantId, org.teamId, mgr.membershipId, creator.userId]
+    await withTenantPgClient(
+      org.teamId,
+      (client) =>
+        client.query(
+          `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, granted_by)
+           VALUES ($1, $2, $3, 'SCHED.SHIFTS.CREATE', $4)`,
+          [grantId, org.teamId, mgr.membershipId, creator.userId]
+        ),
+      pool
     );
 
     // Least-privilege (021): rota_app cannot DELETE from workplaces
@@ -840,7 +925,11 @@ describe('A4.4 Core PostgreSQL Integration Suite (Disposable Port 5439)', () => 
       pool
     );
     expect(wpAfter.rows[0].created_by).toBeNull();
-    const grantAfter = await pool.query(`SELECT granted_by FROM membership_permission_grants WHERE id = $1`, [grantId]);
+    const grantAfter = await withTenantPgClient(
+      org.teamId,
+      (c) => c.query(`SELECT granted_by FROM membership_permission_grants WHERE id = $1`, [grantId]),
+      pool
+    );
     expect(grantAfter.rows[0].granted_by).toBeNull();
 
     // Least-privilege: rota_app cannot DELETE from membership_workplaces
@@ -866,7 +955,11 @@ describe('A4.4 Core PostgreSQL Integration Suite (Disposable Port 5439)', () => 
       ownerClient.release();
     }
     await pool.query(`DELETE FROM team_memberships WHERE id = $1`, [mgr.membershipId]);
-    const grantCountAfter = await pool.query(`SELECT COUNT(*)::int AS cnt FROM membership_permission_grants WHERE id = $1`, [grantId]);
+    const grantCountAfter = await withTenantPgClient(
+      org.teamId,
+      (c) => c.query(`SELECT COUNT(*)::int AS cnt FROM membership_permission_grants WHERE id = $1`, [grantId]),
+      pool
+    );
     expect(grantCountAfter.rows[0].cnt).toBe(0);
 
     // Multi-statement transaction rollback: valid first insert must roll back if second statement fails trigger

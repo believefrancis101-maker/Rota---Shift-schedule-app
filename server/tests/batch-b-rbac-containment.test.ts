@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import app from '../src/index.js';
-import { checkDatabaseHealth, primaryPool } from '../src/config/db.js';
+import { checkDatabaseHealth, primaryPool, withTenantPgClient } from '../src/config/db.js';
 
 async function signupCompany(suffix: string) {
   const ts = Date.now();
@@ -71,14 +71,16 @@ async function setManagerConfigured(teamId: string, membershipId: string, config
 }
 
 async function grantManagerPermissions(teamId: string, membershipId: string, permissionIds: string[]) {
-  await primaryPool.query(`DELETE FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2`, [teamId, membershipId]);
-  for (const pid of permissionIds) {
-    await primaryPool.query(
-      `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, created_at)
-       VALUES ($1, $2, $3, $4, NOW())`,
-      [`g-${Date.now()}-${Math.random().toString(16).slice(2)}`, teamId, membershipId, pid]
-    );
-  }
+  await withTenantPgClient(teamId, async (client) => {
+    await client.query(`DELETE FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2`, [teamId, membershipId]);
+    for (const pid of permissionIds) {
+      await client.query(
+        `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, created_at)
+         VALUES ($1, $2, $3, $4, NOW())`,
+        [`g-${Date.now()}-${Math.random().toString(16).slice(2)}`, teamId, membershipId, pid]
+      );
+    }
+  });
 }
 
 async function setMembershipStatus(teamId: string, userId: string, status: string) {
