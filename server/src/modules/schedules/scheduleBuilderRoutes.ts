@@ -871,7 +871,7 @@ export function registerScheduleBuilderRoutes(
               `INSERT INTO weekly_staffing_requirements
                  (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, updated_by, updated_at)
                VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, NOW())
-               ON CONFLICT (team_id, week_start, day_of_week, shift_window, department) DO UPDATE
+               ON CONFLICT (team_id, week_start, day_of_week, shift_window, department) WHERE workplace_id IS NULL DO UPDATE
                SET required_count = EXCLUDED.required_count,
                    updated_by = EXCLUDED.updated_by,
                    updated_at = NOW()`,

@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import request from 'supertest';
 import pg from 'pg';
 import type { Express } from 'express';
@@ -662,5 +664,428 @@ describe('Stage 3.2.1 Workplace Core Implementation (Disposable PG 16 Port 5443)
         )
       )
     ).rejects.toThrow(/foreign key|fk_wdr_workplace_same_org/i);
+  });
+
+  it('6. verifies migration 025 Phase 1 schema prerequisites, cross-org FKs, WSR uniqueness, and LEGACY_BRANCH defaults', async () => {
+    const status = await getMigrationStatus(pool);
+    expect(status.pending).toHaveLength(0);
+    expect(status.checksumMismatches).toHaveLength(0);
+    expect(status.applied).toContain('025_stage3_2_workplace_id_prerequisites.sql');
+
+    const orgA = await signupOwner('s32p1-a');
+    const orgB = await signupOwner('s32p1-b');
+
+    // Existing organisations remain in LEGACY_BRANCH mode with NULL cutover metadata
+    const teamRow = await pool.query<{
+      workplace_authz_mode: string;
+      workplace_cutover_at: Date | null;
+      workplace_cutover_by: string | null;
+    }>(
+      `SELECT workplace_authz_mode, workplace_cutover_at, workplace_cutover_by FROM teams WHERE id = $1`,
+      [orgA.teamId]
+    );
+    expect(teamRow.rows[0]).toEqual({
+      workplace_authz_mode: 'LEGACY_BRANCH',
+      workplace_cutover_at: null,
+      workplace_cutover_by: null,
+    });
+
+    // Invalid workplace_authz_mode rejected by CHECK constraint
+    await expect(
+      pool.query(`UPDATE teams SET workplace_authz_mode = 'INVALID_MODE' WHERE id = $1`, [orgA.teamId])
+    ).rejects.toMatchObject({ code: '23514' });
+
+    const wpA1 = (
+      await request(app)
+        .post(`/api/teams/${orgA.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${orgA.token}`)
+        .send({ name: 'Ikeja HQ' })
+        .expect(201)
+    ).body.workplace;
+    const wpA2 = (
+      await request(app)
+        .post(`/api/teams/${orgA.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${orgA.token}`)
+        .send({ name: 'Lekki Annex' })
+        .expect(201)
+    ).body.workplace;
+    const wpB1 = (
+      await request(app)
+        .post(`/api/teams/${orgB.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${orgB.token}`)
+        .send({ name: 'OrgB Branch' })
+        .expect(201)
+    ).body.workplace;
+
+    // A) Shifts: preserves legacy branch with NULL workplace_id (no backfill), allows same-org workplace_id, blocks cross-org
+    const legacyShiftId = crypto.randomUUID();
+    const wpShiftId = crypto.randomUUID();
+    const startIso = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+    const endIso = new Date(Date.now() + 32 * 3600 * 1000).toISOString();
+    await withTenantPgClient(orgA.teamId, async (client) => {
+      await client.query(
+        `INSERT INTO shifts (id, team_id, role_required, department, branch, start_time, end_time, status)
+         VALUES ($1, $2, 'Cashier', 'Sales', 'Legacy Text Branch', $3, $4, 'OPEN')`,
+        [legacyShiftId, orgA.teamId, startIso, endIso]
+      );
+      await client.query(
+        `INSERT INTO shifts (id, team_id, role_required, department, branch, workplace_id, start_time, end_time, status)
+         VALUES ($1, $2, 'Cashier', 'Sales', 'Ikeja HQ', $3, $4, $5, 'OPEN')`,
+        [wpShiftId, orgA.teamId, wpA1.id, startIso, endIso]
+      );
+    });
+    const shiftCheck = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(`SELECT id, branch, workplace_id FROM shifts WHERE id = ANY($1::varchar[])`, [
+        [legacyShiftId, wpShiftId],
+      ])
+    );
+    const byShiftId = new Map(shiftCheck.rows.map((r: any) => [r.id, r]));
+    expect(byShiftId.get(legacyShiftId)).toEqual({
+      id: legacyShiftId,
+      branch: 'Legacy Text Branch',
+      workplace_id: null,
+    });
+    expect(byShiftId.get(wpShiftId)).toEqual({
+      id: wpShiftId,
+      branch: 'Ikeja HQ',
+      workplace_id: wpA1.id,
+    });
+
+    // Cross-org shifts.workplace_id rejected by fk_shifts_workplace_same_org
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO shifts (id, team_id, role_required, department, workplace_id, start_time, end_time, status)
+           VALUES ($1, $2, 'Cashier', 'Sales', $3, $4, $5, 'OPEN')`,
+          [crypto.randomUUID(), orgA.teamId, wpB1.id, startIso, endIso]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23503' });
+
+    // B) Weekly staffing requirements: org-default (NULL) + multiple workplace-specific rows coexist, duplicates rejected, cross-org rejected
+    const weekStart = '2027-03-01';
+    await withTenantPgClient(orgA.teamId, async (client) => {
+      await client.query(
+        `INSERT INTO weekly_staffing_requirements (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, workplace_id)
+         VALUES ($1, $2, $3::date, 0, 'MORNING', 2, 'ALL', 'Legacy WSR Branch', NULL)`,
+        [crypto.randomUUID(), orgA.teamId, weekStart]
+      );
+      await client.query(
+        `INSERT INTO weekly_staffing_requirements (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, workplace_id)
+         VALUES ($1, $2, $3::date, 0, 'MORNING', 3, 'ALL', 'Ikeja HQ', $4)`,
+        [crypto.randomUUID(), orgA.teamId, weekStart, wpA1.id]
+      );
+      await client.query(
+        `INSERT INTO weekly_staffing_requirements (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, workplace_id)
+         VALUES ($1, $2, $3::date, 0, 'MORNING', 4, 'ALL', 'Lekki Annex', $4)`,
+        [crypto.randomUUID(), orgA.teamId, weekStart, wpA2.id]
+      );
+    });
+
+    // Duplicate org-level (workplace_id IS NULL) rejected
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO weekly_staffing_requirements (id, team_id, week_start, day_of_week, shift_window, required_count, department, workplace_id)
+           VALUES ($1, $2, $3::date, 0, 'MORNING', 5, 'ALL', NULL)`,
+          [crypto.randomUUID(), orgA.teamId, weekStart]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23505' });
+
+    // Duplicate workplace-level (same workplace_id) rejected
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO weekly_staffing_requirements (id, team_id, week_start, day_of_week, shift_window, required_count, department, workplace_id)
+           VALUES ($1, $2, $3::date, 0, 'MORNING', 5, 'ALL', $4)`,
+          [crypto.randomUUID(), orgA.teamId, weekStart, wpA1.id]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23505' });
+
+    // Cross-org workplace_id on WSR rejected
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO weekly_staffing_requirements (id, team_id, week_start, day_of_week, shift_window, required_count, department, workplace_id)
+           VALUES ($1, $2, $3::date, 1, 'MORNING', 2, 'ALL', $4)`,
+          [crypto.randomUUID(), orgA.teamId, weekStart, wpB1.id]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23503' });
+
+    // Existing PUT /schedule-builder/requirements upsert continues to work without runtime change
+    const wsrPut = await request(app)
+      .put(`/api/teams/${orgA.teamId}/schedule-builder/requirements`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({
+        weekStart,
+        requirements: [{ dayIndex: 0, shiftWindow: 'MORNING', requiredCount: 6, department: 'ALL' }],
+      });
+    expect(wsrPut.status).toBe(200);
+  });
+
+  it('7. enforces membership_workplaces & invitation_workplaces integrity triggers, FORCE RLS, and least-privilege grants (no TRUNCATE/DELETE/PUBLIC)', async () => {
+    const orgA = await signupOwner('s32p1-sec-a');
+    const orgB = await signupOwner('s32p1-sec-b');
+
+    const wpA1 = (
+      await request(app)
+        .post(`/api/teams/${orgA.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${orgA.token}`)
+        .send({ name: 'Main Site' })
+        .expect(201)
+    ).body.workplace;
+    const wpA2 = (
+      await request(app)
+        .post(`/api/teams/${orgA.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${orgA.token}`)
+        .send({ name: 'Second Site' })
+        .expect(201)
+    ).body.workplace;
+    const wpB1 = (
+      await request(app)
+        .post(`/api/teams/${orgB.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${orgB.token}`)
+        .send({ name: 'OrgB Site' })
+        .expect(201)
+    ).body.workplace;
+
+    const staff = await inviteAndJoinMember({
+      ownerToken: orgA.token,
+      teamId: orgA.teamId,
+      role: 'STAFF',
+      label: 's32p1-staff',
+    });
+    const mgr = await inviteAndJoinMember({
+      ownerToken: orgA.token,
+      teamId: orgA.teamId,
+      role: 'MANAGER',
+      label: 's32p1-mgr',
+    });
+
+    // E1) Conflicting active STAFF_PRIMARY + STAFF_AUTHORIZED for same (membership_id, workplace_id) rejected at DB level
+    await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(
+        `INSERT INTO membership_workplaces (id, team_id, membership_id, workplace_id, relationship_type, status)
+         VALUES ($1, $2, $3, $4, 'STAFF_PRIMARY', 'ACTIVE')`,
+        [crypto.randomUUID(), orgA.teamId, staff.membershipId, wpA1.id]
+      )
+    );
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO membership_workplaces (id, team_id, membership_id, workplace_id, relationship_type, status)
+           VALUES ($1, $2, $3, $4, 'STAFF_AUTHORIZED', 'ACTIVE')`,
+          [crypto.randomUUID(), orgA.teamId, staff.membershipId, wpA1.id]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23514' });
+
+    // E2) Active MANAGER_SCOPE rejected for non-MANAGER (STAFF), allowed for MANAGER
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO membership_workplaces (id, team_id, membership_id, workplace_id, relationship_type, status)
+           VALUES ($1, $2, $3, $4, 'MANAGER_SCOPE', 'ACTIVE')`,
+          [crypto.randomUUID(), orgA.teamId, staff.membershipId, wpA2.id]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23514' });
+
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO membership_workplaces (id, team_id, membership_id, workplace_id, relationship_type, status)
+           VALUES ($1, $2, $3, $4, 'MANAGER_SCOPE', 'ACTIVE')`,
+          [crypto.randomUUID(), orgA.teamId, mgr.membershipId, wpA2.id]
+        )
+      )
+    ).resolves.toBeDefined();
+
+    // C) invitation_workplaces: same-org FKs, conflict & role triggers, FORCE RLS, and least-privilege grants
+    const staffInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({
+        email: `s32p1-inv-staff-${crypto.randomUUID().slice(0, 8)}@example.com`,
+        role: 'STAFF',
+        assignedBranch: 'Main Site',
+      })
+      .expect(201);
+    const mgrInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({
+        email: `s32p1-inv-mgr-${crypto.randomUUID().slice(0, 8)}@example.com`,
+        role: 'MANAGER',
+        assignedBranch: 'Main Site',
+      })
+      .expect(201);
+
+    const invWpId = crypto.randomUUID();
+    await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(
+        `INSERT INTO invitation_workplaces (id, team_id, invitation_id, workplace_id, relationship_type, status)
+         VALUES ($1, $2, $3, $4, 'STAFF_PRIMARY', 'ACTIVE')`,
+        [invWpId, orgA.teamId, staffInv.body.inviteId, wpA1.id]
+      )
+    );
+
+    // Conflicting active STAFF_PRIMARY + STAFF_AUTHORIZED on invitation_workplaces rejected
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO invitation_workplaces (id, team_id, invitation_id, workplace_id, relationship_type, status)
+           VALUES ($1, $2, $3, $4, 'STAFF_AUTHORIZED', 'ACTIVE')`,
+          [crypto.randomUUID(), orgA.teamId, staffInv.body.inviteId, wpA1.id]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23514' });
+
+    // MANAGER_SCOPE on STAFF invitation rejected; allowed on MANAGER invitation
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO invitation_workplaces (id, team_id, invitation_id, workplace_id, relationship_type, status)
+           VALUES ($1, $2, $3, $4, 'MANAGER_SCOPE', 'ACTIVE')`,
+          [crypto.randomUUID(), orgA.teamId, staffInv.body.inviteId, wpA2.id]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23514' });
+
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO invitation_workplaces (id, team_id, invitation_id, workplace_id, relationship_type, status)
+           VALUES ($1, $2, $3, $4, 'MANAGER_SCOPE', 'ACTIVE')`,
+          [crypto.randomUUID(), orgA.teamId, mgrInv.body.inviteId, wpA2.id]
+        )
+      )
+    ).resolves.toBeDefined();
+
+    // Cross-org workplace_id on invitation_workplaces rejected
+    await expect(
+      withTenantPgClient(orgA.teamId, (client) =>
+        client.query(
+          `INSERT INTO invitation_workplaces (id, team_id, invitation_id, workplace_id, relationship_type, status)
+           VALUES ($1, $2, $3, $4, 'STAFF_AUTHORIZED', 'ACTIVE')`,
+          [crypto.randomUUID(), orgA.teamId, staffInv.body.inviteId, wpB1.id]
+        )
+      )
+    ).rejects.toMatchObject({ code: '23503' });
+
+    // FORCE RLS check on invitation_workplaces
+    const rlsRes = await pool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'invitation_workplaces'`
+    );
+    expect(rlsRes.rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+
+    // Runtime role rota_app_user: fail-closed RLS, cross-tenant blocked, DELETE & TRUNCATE forbidden
+    const c = await pool.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query(`SET LOCAL ROLE rota_app_user`);
+      // No tenant -> 0 rows
+      const noTenant = await c.query(`SELECT id FROM invitation_workplaces`);
+      expect(noTenant.rows).toHaveLength(0);
+
+      // Org B tenant -> cannot see Org A rows
+      await c.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [orgB.teamId]);
+      const crossTenant = await c.query(`SELECT id FROM invitation_workplaces`);
+      expect(crossTenant.rows).toHaveLength(0);
+
+      // Org A tenant -> sees Org A rows, cannot DELETE or TRUNCATE invitation_workplaces or membership_workplaces
+      await c.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [orgA.teamId]);
+      const sameTenant = await c.query(`SELECT id FROM invitation_workplaces WHERE id = $1`, [invWpId]);
+      expect(sameTenant.rows).toHaveLength(1);
+      await c.query('COMMIT');
+
+      for (const tbl of ['invitation_workplaces', 'membership_workplaces']) {
+        await c.query('BEGIN');
+        await c.query(`SET LOCAL ROLE rota_app_user`);
+        await c.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [orgA.teamId]);
+        await expect(c.query(`DELETE FROM ${tbl}`)).rejects.toMatchObject({ code: '42501' });
+        await c.query('ROLLBACK');
+
+        await c.query('BEGIN');
+        await c.query(`SET LOCAL ROLE rota_app_user`);
+        await expect(c.query(`TRUNCATE TABLE ${tbl}`)).rejects.toMatchObject({ code: '42501' });
+        await c.query('ROLLBACK');
+      }
+    } finally {
+      c.release();
+    }
+
+    // Verify PUBLIC has zero grants on invitation_workplaces and membership_workplaces
+    const pubGrants = await pool.query(
+      `SELECT table_name, privilege_type
+       FROM information_schema.role_table_grants
+       WHERE grantee = 'PUBLIC' AND table_name IN ('invitation_workplaces', 'membership_workplaces')`
+    );
+    expect(pubGrants.rows).toHaveLength(0);
+  });
+
+  it('8. verifies fresh-install init.sql executes cleanly and matches migration 025 schema parity', async () => {
+    const freshDbName = `rota_test_init025_${crypto.randomUUID().slice(0, 8)}`;
+    const initSqlPath = path.resolve(process.cwd(), 'src/db/init.sql');
+    const initSql = await fs.readFile(initSqlPath, 'utf8');
+
+    const adminPool = new pg.Pool({ connectionString: harness.getBaseUrl(), max: 1 });
+    let freshPool: pg.Pool | null = null;
+    try {
+      await adminPool.query(`CREATE DATABASE "${freshDbName}"`);
+      freshPool = new pg.Pool({
+        connectionString: withDatabaseName(harness.getBaseUrl(), freshDbName),
+        max: 2,
+      });
+      await freshPool.query(initSql);
+
+      const shiftsCol = await freshPool.query(
+        `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'shifts' AND column_name = 'workplace_id'`
+      );
+      expect(shiftsCol.rows[0]).toEqual({ column_name: 'workplace_id', is_nullable: 'YES' });
+
+      const wsrCol = await freshPool.query(
+        `SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'weekly_staffing_requirements' AND column_name = 'workplace_id'`
+      );
+      expect(wsrCol.rows[0]).toEqual({ column_name: 'workplace_id', is_nullable: 'YES' });
+
+      const teamsCols = await freshPool.query(
+        `SELECT column_name FROM information_schema.columns WHERE table_name = 'teams' AND column_name IN ('workplace_authz_mode', 'workplace_cutover_at', 'workplace_cutover_by')`
+      );
+      expect(teamsCols.rows.map((r: any) => r.column_name).sort()).toEqual([
+        'workplace_authz_mode',
+        'workplace_cutover_at',
+        'workplace_cutover_by',
+      ]);
+
+      const invWpRls = await freshPool.query(
+        `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'invitation_workplaces'`
+      );
+      expect(invWpRls.rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+
+      const triggers = await freshPool.query(
+        `SELECT tgname FROM pg_trigger WHERE tgname IN ('trg_membership_workplaces_integrity', 'trg_invitation_workplaces_integrity')`
+      );
+      expect(triggers.rows.map((r: any) => r.tgname).sort()).toEqual([
+        'trg_invitation_workplaces_integrity',
+        'trg_membership_workplaces_integrity',
+      ]);
+
+      const wsrIdx = await freshPool.query(
+        `SELECT indexname FROM pg_indexes WHERE tablename = 'weekly_staffing_requirements' AND indexname IN ('uq_wsr_team_week_day_win_dept_org_default', 'uq_wsr_team_wp_week_day_win_dept', 'idx_wsr_team_workplace_week')`
+      );
+      expect(wsrIdx.rows.map((r: any) => r.indexname).sort()).toEqual([
+        'idx_wsr_team_workplace_week',
+        'uq_wsr_team_week_day_win_dept_org_default',
+        'uq_wsr_team_wp_week_day_win_dept',
+      ]);
+    } finally {
+      await freshPool?.end().catch(() => {});
+      await adminPool.query(`DROP DATABASE IF EXISTS "${freshDbName}" WITH (FORCE)`).catch(() => {});
+      await adminPool.end().catch(() => {});
+    }
   });
 });

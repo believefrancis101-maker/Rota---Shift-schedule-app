@@ -23,8 +23,13 @@ CREATE TABLE IF NOT EXISTS teams (
     default_max_working_days INT,
     default_weekly_hours_limit NUMERIC(5,2),
     default_min_rest_hours NUMERIC(4,2),
+    workplace_authz_mode VARCHAR(20) NOT NULL DEFAULT 'LEGACY_BRANCH',
+    workplace_cutover_at TIMESTAMPTZ NULL,
+    workplace_cutover_by VARCHAR(36) NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_teams_workplace_authz_mode
+      CHECK (workplace_authz_mode IN ('LEGACY_BRANCH', 'DUAL_READ_VERIFY', 'WORKPLACE_ID'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_teams_country_code ON teams (country_code);
@@ -64,6 +69,19 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE INDEX IF NOT EXISTS idx_users_team_id ON users (team_id);
 CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
 CREATE INDEX IF NOT EXISTS idx_users_team_status ON users (team_id, membership_status);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'teams'::regclass AND conname = 'fk_teams_workplace_cutover_by'
+  ) THEN
+    ALTER TABLE teams
+      ADD CONSTRAINT fk_teams_workplace_cutover_by
+      FOREIGN KEY (workplace_cutover_by)
+      REFERENCES users (id) ON DELETE SET NULL;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS workplaces (
     id VARCHAR(36) PRIMARY KEY,
@@ -170,6 +188,64 @@ CREATE INDEX IF NOT EXISTS idx_membership_workplaces_team_workplace_type_status
 CREATE INDEX IF NOT EXISTS idx_membership_workplaces_membership_type_status
   ON membership_workplaces (membership_id, relationship_type, status);
 
+CREATE OR REPLACE FUNCTION enforce_membership_workplaces_integrity()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_role VARCHAR(50);
+  v_opposite_type VARCHAR(30);
+BEGIN
+  IF NEW.status <> 'ACTIVE' THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.relationship_type IN ('STAFF_PRIMARY', 'STAFF_AUTHORIZED') THEN
+    v_opposite_type := CASE
+      WHEN NEW.relationship_type = 'STAFF_PRIMARY' THEN 'STAFF_AUTHORIZED'
+      ELSE 'STAFF_PRIMARY'
+    END;
+    IF EXISTS (
+      SELECT 1
+      FROM membership_workplaces mw
+      WHERE mw.team_id = NEW.team_id
+        AND mw.membership_id = NEW.membership_id
+        AND mw.workplace_id = NEW.workplace_id
+        AND mw.relationship_type = v_opposite_type
+        AND mw.status = 'ACTIVE'
+        AND mw.id <> NEW.id
+    ) THEN
+      RAISE EXCEPTION 'Membership % cannot hold both active STAFF_PRIMARY and STAFF_AUTHORIZED for workplace %',
+        NEW.membership_id, NEW.workplace_id
+        USING ERRCODE = '23514';
+    END IF;
+  END IF;
+
+  IF NEW.relationship_type = 'MANAGER_SCOPE' THEN
+    SELECT tm.role
+      INTO v_role
+    FROM team_memberships tm
+    WHERE tm.id = NEW.membership_id
+      AND tm.team_id = NEW.team_id
+    LIMIT 1;
+
+    IF NOT FOUND OR UPPER(COALESCE(v_role, '')) <> 'MANAGER' THEN
+      RAISE EXCEPTION 'MANAGER_SCOPE membership workplace requires MANAGER role (found %)',
+        COALESCE(v_role, 'NONE')
+        USING ERRCODE = '23514';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_membership_workplaces_integrity ON membership_workplaces;
+CREATE TRIGGER trg_membership_workplaces_integrity
+  BEFORE INSERT OR UPDATE ON membership_workplaces
+  FOR EACH ROW
+  EXECUTE FUNCTION enforce_membership_workplaces_integrity();
+
 ALTER TABLE membership_workplaces ENABLE ROW LEVEL SECURITY;
 ALTER TABLE membership_workplaces FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS rota_tenant_isolation ON membership_workplaces;
@@ -177,14 +253,15 @@ CREATE POLICY rota_tenant_isolation ON membership_workplaces
   USING ((team_id)::text = NULLIF(current_setting('app.current_tenant_id', true), ''))
   WITH CHECK ((team_id)::text = NULLIF(current_setting('app.current_tenant_id', true), ''));
 
+REVOKE ALL ON TABLE membership_workplaces FROM PUBLIC;
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rota_app') THEN
-    EXECUTE 'REVOKE DELETE ON TABLE membership_workplaces FROM rota_app';
+    EXECUTE 'REVOKE DELETE, TRUNCATE ON TABLE membership_workplaces FROM rota_app';
     EXECUTE 'GRANT SELECT, INSERT, UPDATE ON TABLE membership_workplaces TO rota_app';
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rota_app_user') THEN
-    EXECUTE 'REVOKE DELETE ON TABLE membership_workplaces FROM rota_app_user';
+    EXECUTE 'REVOKE DELETE, TRUNCATE ON TABLE membership_workplaces FROM rota_app_user';
     EXECUTE 'GRANT SELECT, INSERT, UPDATE ON TABLE membership_workplaces TO rota_app_user';
   END IF;
 END $$;
@@ -213,6 +290,115 @@ CREATE TABLE IF NOT EXISTS team_invitations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_invitations_team ON team_invitations (team_id, status);
+
+CREATE TABLE IF NOT EXISTS invitation_workplaces (
+    id VARCHAR(36) PRIMARY KEY,
+    team_id VARCHAR(36) NOT NULL REFERENCES teams(id) ON DELETE RESTRICT,
+    invitation_id VARCHAR(36) NOT NULL,
+    workplace_id VARCHAR(36) NOT NULL,
+    relationship_type VARCHAR(30) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_by VARCHAR(36) NULL REFERENCES users(id) ON DELETE SET NULL,
+    updated_by VARCHAR(36) NULL REFERENCES users(id) ON DELETE SET NULL,
+    CONSTRAINT chk_invitation_workplaces_relationship_type
+      CHECK (relationship_type IN ('STAFF_PRIMARY', 'STAFF_AUTHORIZED', 'MANAGER_SCOPE')),
+    CONSTRAINT chk_invitation_workplaces_status
+      CHECK (status IN ('ACTIVE', 'INACTIVE')),
+    CONSTRAINT uq_invitation_workplaces_id_team_id UNIQUE (id, team_id),
+    CONSTRAINT uq_invitation_workplaces_inv_wp_type UNIQUE (invitation_id, workplace_id, relationship_type),
+    CONSTRAINT fk_invitation_workplaces_invitation_same_org
+      FOREIGN KEY (invitation_id, team_id) REFERENCES team_invitations (id, team_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_invitation_workplaces_workplace_same_org
+      FOREIGN KEY (workplace_id, team_id) REFERENCES workplaces (id, team_id) ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_invitation_workplaces_one_active_primary
+  ON invitation_workplaces (invitation_id)
+  WHERE relationship_type = 'STAFF_PRIMARY' AND status = 'ACTIVE';
+CREATE INDEX IF NOT EXISTS idx_invitation_workplaces_team_inv_status
+  ON invitation_workplaces (team_id, invitation_id, status);
+CREATE INDEX IF NOT EXISTS idx_invitation_workplaces_team_wp_type_status
+  ON invitation_workplaces (team_id, workplace_id, relationship_type, status);
+
+CREATE OR REPLACE FUNCTION enforce_invitation_workplaces_integrity()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_role VARCHAR(50);
+  v_opposite_type VARCHAR(30);
+BEGIN
+  IF NEW.status <> 'ACTIVE' THEN
+    RETURN NEW;
+  END IF;
+
+  IF NEW.relationship_type IN ('STAFF_PRIMARY', 'STAFF_AUTHORIZED') THEN
+    v_opposite_type := CASE
+      WHEN NEW.relationship_type = 'STAFF_PRIMARY' THEN 'STAFF_AUTHORIZED'
+      ELSE 'STAFF_PRIMARY'
+    END;
+    IF EXISTS (
+      SELECT 1
+      FROM invitation_workplaces iw
+      WHERE iw.team_id = NEW.team_id
+        AND iw.invitation_id = NEW.invitation_id
+        AND iw.workplace_id = NEW.workplace_id
+        AND iw.relationship_type = v_opposite_type
+        AND iw.status = 'ACTIVE'
+        AND iw.id <> NEW.id
+    ) THEN
+      RAISE EXCEPTION 'Invitation % cannot hold both active STAFF_PRIMARY and STAFF_AUTHORIZED for workplace %',
+        NEW.invitation_id, NEW.workplace_id
+        USING ERRCODE = '23514';
+    END IF;
+  END IF;
+
+  IF NEW.relationship_type = 'MANAGER_SCOPE' THEN
+    SELECT ti.role
+      INTO v_role
+    FROM team_invitations ti
+    WHERE ti.id = NEW.invitation_id
+      AND ti.team_id = NEW.team_id
+    LIMIT 1;
+
+    IF NOT FOUND OR UPPER(COALESCE(v_role, '')) <> 'MANAGER' THEN
+      RAISE EXCEPTION 'MANAGER_SCOPE invitation workplace requires MANAGER invitation role (found %)',
+        COALESCE(v_role, 'NONE')
+        USING ERRCODE = '23514';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_invitation_workplaces_integrity ON invitation_workplaces;
+CREATE TRIGGER trg_invitation_workplaces_integrity
+  BEFORE INSERT OR UPDATE ON invitation_workplaces
+  FOR EACH ROW
+  EXECUTE FUNCTION enforce_invitation_workplaces_integrity();
+
+ALTER TABLE invitation_workplaces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invitation_workplaces FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS rota_tenant_isolation ON invitation_workplaces;
+CREATE POLICY rota_tenant_isolation ON invitation_workplaces
+  USING ((team_id)::text = NULLIF(current_setting('app.current_tenant_id', true), ''))
+  WITH CHECK ((team_id)::text = NULLIF(current_setting('app.current_tenant_id', true), ''));
+
+REVOKE ALL ON TABLE invitation_workplaces FROM PUBLIC;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rota_app') THEN
+    EXECUTE 'REVOKE DELETE, TRUNCATE ON TABLE invitation_workplaces FROM rota_app';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE ON TABLE invitation_workplaces TO rota_app';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rota_app_user') THEN
+    EXECUTE 'REVOKE DELETE, TRUNCATE ON TABLE invitation_workplaces FROM rota_app_user';
+    EXECUTE 'GRANT SELECT, INSERT, UPDATE ON TABLE invitation_workplaces TO rota_app_user';
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS membership_permission_grants (
     id VARCHAR(36) PRIMARY KEY,
@@ -282,6 +468,7 @@ CREATE TABLE IF NOT EXISTS shifts (
     role_required VARCHAR(100) NOT NULL,
     department VARCHAR(100) NOT NULL DEFAULT 'General',
     branch VARCHAR(120),
+    workplace_id VARCHAR(36) NULL,
     location VARCHAR(150),
     rotation_pattern VARCHAR(100) NOT NULL DEFAULT '4-On 4-Off Rotation',
     notes TEXT,
@@ -293,11 +480,15 @@ CREATE TABLE IF NOT EXISTS shifts (
     conflict_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uq_shifts_id_team_id UNIQUE (id, team_id)
+    CONSTRAINT uq_shifts_id_team_id UNIQUE (id, team_id),
+    CONSTRAINT fk_shifts_workplace_same_org
+      FOREIGN KEY (workplace_id, team_id) REFERENCES workplaces (id, team_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_shifts_team_start ON shifts (team_id, start_time);
 CREATE INDEX IF NOT EXISTS idx_shifts_user_start ON shifts (user_id, start_time);
+CREATE INDEX IF NOT EXISTS idx_shifts_team_workplace_start ON shifts (team_id, workplace_id, start_time);
+CREATE INDEX IF NOT EXISTS idx_shifts_team_workplace_status ON shifts (team_id, workplace_id, status) WHERE workplace_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS time_entries (
     id VARCHAR(36) PRIMARY KEY,
@@ -796,16 +987,27 @@ CREATE TABLE IF NOT EXISTS weekly_staffing_requirements (
     required_count INT NOT NULL DEFAULT 1,
     department VARCHAR(100) NOT NULL DEFAULT 'ALL',
     branch VARCHAR(120),
+    workplace_id VARCHAR(36) NULL,
     updated_by VARCHAR(36) REFERENCES users(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT chk_wsr_day_range CHECK (day_of_week >= 0 AND day_of_week <= 6),
     CONSTRAINT chk_wsr_req_count CHECK (required_count >= 0 AND required_count <= 500),
-    CONSTRAINT uq_wsr_team_week_day_win_dept UNIQUE (team_id, week_start, day_of_week, shift_window, department),
-    CONSTRAINT uq_wsr_id_team_id UNIQUE (id, team_id)
+    CONSTRAINT uq_wsr_id_team_id UNIQUE (id, team_id),
+    CONSTRAINT fk_wsr_workplace_same_org
+      FOREIGN KEY (workplace_id, team_id) REFERENCES workplaces (id, team_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_wsr_team_week ON weekly_staffing_requirements (team_id, week_start, day_of_week);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wsr_team_week_day_win_dept_org_default
+  ON weekly_staffing_requirements (team_id, week_start, day_of_week, shift_window, department)
+  WHERE workplace_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_wsr_team_wp_week_day_win_dept
+  ON weekly_staffing_requirements (team_id, workplace_id, week_start, day_of_week, shift_window, department)
+  WHERE workplace_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wsr_team_workplace_week
+  ON weekly_staffing_requirements (team_id, workplace_id, week_start, day_of_week)
+  WHERE workplace_id IS NOT NULL;
 
 -- 2) Scan-run snapshot mechanism (Correction 3): verifiable completeness before readiness can be declared.
 -- Readiness cannot be declared from incomplete/inconsistent live-source comparison.

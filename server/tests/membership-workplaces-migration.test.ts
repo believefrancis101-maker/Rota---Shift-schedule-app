@@ -45,7 +45,7 @@ describe('Stage 3.2 Migration 2a - membership_workplaces', () => {
     }
   }
 
-  async function seedOrg(label: string) {
+  async function seedOrg(label: string, role: 'STAFF' | 'MANAGER' = 'STAFF') {
     requireDb();
     const teamId = crypto.randomUUID();
     const userId = crypto.randomUUID();
@@ -58,13 +58,13 @@ describe('Stage 3.2 Migration 2a - membership_workplaces', () => {
     );
     await tempPool!.query(
       `INSERT INTO users (id, team_id, email, password_hash, name, role, membership_status)
-       VALUES ($1,$2,$3,'hash','User ${label}','STAFF','ACTIVE')`,
-      [userId, teamId, email]
+       VALUES ($1,$2,$3,'hash','User ${label}',$4,'ACTIVE')`,
+      [userId, teamId, email, role]
     );
     await tempPool!.query(
       `INSERT INTO team_memberships (id, user_id, team_id, role, membership_status)
-       VALUES ($1,$2,$3,'STAFF','ACTIVE')`,
-      [membershipId, userId, teamId]
+       VALUES ($1,$2,$3,$4,'ACTIVE')`,
+      [membershipId, userId, teamId, role]
     );
     await inTenantTx(teamId, (client) =>
       client.query(
@@ -168,7 +168,7 @@ describe('Stage 3.2 Migration 2a - membership_workplaces', () => {
 
   it('supports STAFF_PRIMARY/STAFF_AUTHORIZED/MANAGER_SCOPE and enforces at-most-one active primary', async () => {
     requireDb();
-    const org = await seedOrg('p1');
+    const org = await seedOrg('p1', 'MANAGER');
     const wp2 = crypto.randomUUID();
     const wp3 = crypto.randomUUID();
     const primaryId = crypto.randomUUID();
@@ -195,12 +195,12 @@ describe('Stage 3.2 Migration 2a - membership_workplaces', () => {
         client.query(
           `INSERT INTO membership_workplaces (id, team_id, membership_id, workplace_id, relationship_type, status)
            VALUES ($1,$2,$3,$4,'STAFF_PRIMARY','ACTIVE')`,
-          [crypto.randomUUID(), org.teamId, org.membershipId, wp2]
+          [crypto.randomUUID(), org.teamId, org.membershipId, wp3]
         )
       )
     ).rejects.toThrow();
 
-    // deactivating primary allows new active primary (controlled transition)
+    // deactivating primary allows new active primary on a non-conflicting workplace (controlled transition)
     await inTenantTx(org.teamId, (client) =>
       client.query(`UPDATE membership_workplaces SET status='INACTIVE', updated_at=NOW() WHERE id=$1`, [primaryId])
     );
@@ -209,7 +209,7 @@ describe('Stage 3.2 Migration 2a - membership_workplaces', () => {
         client.query(
           `INSERT INTO membership_workplaces (id, team_id, membership_id, workplace_id, relationship_type, status)
            VALUES ($1,$2,$3,$4,'STAFF_PRIMARY','ACTIVE')`,
-          [crypto.randomUUID(), org.teamId, org.membershipId, wp2]
+          [crypto.randomUUID(), org.teamId, org.membershipId, wp3]
         )
       )
     ).resolves.toBeDefined();
@@ -217,8 +217,8 @@ describe('Stage 3.2 Migration 2a - membership_workplaces', () => {
 
   it('enforces same-org composite FKs and RESTRICT delete semantics', async () => {
     requireDb();
-    const a = await seedOrg('a1');
-    const b = await seedOrg('b1');
+    const a = await seedOrg('a1', 'MANAGER');
+    const b = await seedOrg('b1', 'MANAGER');
 
     // cross-org membership/workplace mismatch rejected
     await expect(

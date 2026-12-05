@@ -35,6 +35,9 @@ export interface TeamsTable {
   default_max_working_days: Generated<number | null>;
   default_weekly_hours_limit: Generated<number | null>;
   default_min_rest_hours: Generated<number | null>;
+  workplace_authz_mode: Generated<'LEGACY_BRANCH' | 'DUAL_READ_VERIFY' | 'WORKPLACE_ID'>;
+  workplace_cutover_at: NullableTimestampCol;
+  workplace_cutover_by: string | null;
   created_at: Generated<Date>;
   updated_at: TimestampCol;
 }
@@ -291,6 +294,19 @@ export interface InvitationPermissionGrantsTable {
   updated_at: TimestampCol;
 }
 
+export interface InvitationWorkplacesTable {
+  id: string;
+  team_id: string;
+  invitation_id: string;
+  workplace_id: string;
+  relationship_type: 'STAFF_PRIMARY' | 'STAFF_AUTHORIZED' | 'MANAGER_SCOPE';
+  status: Generated<'ACTIVE' | 'INACTIVE'>;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+  created_by: string | null;
+  updated_by: string | null;
+}
+
 export interface RefreshTokensTable {
   id: string;
   user_id: string;
@@ -320,6 +336,7 @@ export interface ShiftsTable {
   role_required: string;
   department: Generated<string>;
   branch: string | null;
+  workplace_id: string | null;
   location: string | null;
   rotation_pattern: Generated<string>;
   notes: string | null;
@@ -626,6 +643,7 @@ export interface WeeklyStaffingRequirementsTable {
   required_count: Generated<number>;
   department: Generated<string>;
   branch: string | null;
+  workplace_id: string | null;
   updated_by: string | null;
   created_at: Generated<Date>;
   updated_at: TimestampCol;
@@ -648,6 +666,7 @@ export interface RotaDatabase {
   workplace_legacy_remediation_audit: WorkplaceLegacyRemediationAuditTable;
   team_invitations: TeamInvitationsTable;
   invitation_permission_grants: InvitationPermissionGrantsTable;
+  invitation_workplaces: InvitationWorkplacesTable;
   refresh_tokens: RefreshTokensTable;
   magic_links: MagicLinksTable;
   shifts: ShiftsTable;
