@@ -44,14 +44,15 @@ Authoritative, verified engineering reference for AI agents working in `Rota`. K
 - **Tenant context:** Tenant tables enforce `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` keyed on `NULLIF(current_setting('app.current_tenant_id', true), '')`. Always use `withTenantTransaction` or `withTenantPgClient` from `server/src/config/db.ts` (transaction-local `set_config(..., true)`).
 - **Invitation lookup definer (`019`–`020`):** `resolve_pending_invite_by_token(TEXT)` and `find_pending_invites_by_email(TEXT)` are `SECURITY DEFINER` owned by `rota_invite_lookup_definer` (`NOLOGIN NOSUPERUSER NOBYPASSRLS`) with `SELECT` only on `team_invitations` and `teams`. On non-superuser `CREATEROLE` migration paths (PostgreSQL 16+), a superuser must run `REVOKE rota_invite_lookup_definer FROM <migration_runner> CASCADE;` immediately after migration `020` (see `SECURITY.md` §3.2).
 - **Known open gaps (`SECURITY.md` §3.3):**
-  - `team_memberships` and `membership_permission_grants` still lack DB-level `FORCE RLS` (filtered by `team_id` in queries; forward migration pending after cross-org auth/test refactor).
-  - `server/src/db/init.sql` `workplaces` grants are aligned with migration `021` (`SELECT, INSERT, UPDATE` only); migrations remain authoritative.
+  - `membership_permission_grants` enforces `FORCE ROW LEVEL SECURITY` via migration `023` (aligned in `init.sql`).
+  - `team_memberships` still lacks DB-level `FORCE RLS` (requires a separate cross-org auth/login/me resolver design).
+  - `server/src/db/init.sql` grants/policies for `workplaces`, `audit_events`, and `membership_permission_grants` are aligned with migrations `021`–`023`; migrations remain authoritative.
 
 ---
 
 ## 5. Database Migration Rules
 
-- **Forward-only & immutable:** Applied migrations in `server/src/db/migrations/` (`002` through `022` currently) must **never** be edited, deleted, or manually reversed. Fix defects with a new numbered forward migration (`023+`).
+- **Forward-only & immutable:** Applied migrations in `server/src/db/migrations/` (`002` through `023` currently) must **never** be edited, deleted, or manually reversed. Fix defects with a new numbered forward migration (`024+`).
 - **Runner:** `npm --prefix server run db:migrate` / `npm --prefix server run db:check` (`server/src/db/migrator.ts`, advisory-locked with SHA-256 checksums in `schema_migrations`).
 - **Never reset production or dev databases** without explicit approval. Never claim a migration is applied to a target environment unless verified.
 

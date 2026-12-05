@@ -93,8 +93,9 @@ flowchart LR
      (followed by revoking any remaining `pg_auth_members` entries for `rota_invite_lookup_definer` and confirming `COUNT(*) = 0`) before opening application or migration-role sessions.
    - In disposable PostgreSQL 16 testing, `revokeDisposableDefinerMigrationMembership()` executes this fatal superuser cleanup automatically right after `runMigrationsForPool()` succeeds (tearing down the disposable cluster on any failure).
 
-### 3.3 Known follow-up gaps (verified 2026-12-04)
+### 3.3 Known follow-up gaps (verified 2026-12-05)
 
-- `team_memberships` and `membership_permission_grants` are **not** in the migration `005` RLS table list. Runtime queries currently filter by `team_id`, but these tenant-scoped tables lack DB-level fail-closed RLS (unlike `invitation_permission_grants`, `workplaces`, and `membership_workplaces`). Add RLS in a forward migration and verify `resolveOrgMembership()` still works under the required policy.
-- `init.sql` `workplaces` runtime grants have been aligned with migration `021` (`SELECT, INSERT, UPDATE` only; no `DELETE`/`TRUNCATE` for `rota_app`/`rota_app_user`). Migrations remain authoritative.
+- `membership_permission_grants` now enforces fail-closed `FORCE ROW LEVEL SECURITY` via migration `023_membership_permission_grants_force_rls.sql` (and aligned in `init.sql`), with all runtime reads/writes wrapped in `withTenantPgClient`.
+- `team_memberships` is **not** in the migration `005` RLS table list. Runtime queries currently filter by `team_id` / `user_id`, and cross-org authentication paths (login, Google auth, refresh token rotation, `/api/me/organizations`, `/api/me/shifts`) read across organisations by `user_id`; adding DB-level `FORCE RLS` requires a dedicated user-scoped GUC or narrow `SECURITY DEFINER` resolver design.
+- `init.sql` `workplaces` and `audit_events` runtime grants/triggers/policies are aligned with migrations `021`–`022`; migrations remain authoritative.
 - Stage 3.2 `membership_workplaces` relationships are stored, but authorization still reads legacy `assigned_branch` / `authorized_branches` text. Setting workplace relationships does not yet change access until the ID-based cutover lands.
