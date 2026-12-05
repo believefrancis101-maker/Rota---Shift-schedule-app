@@ -116,13 +116,12 @@ describe('Stage 3.2.2 Legacy Reconciliation & Remediation (Disposable PG 16 Port
     };
   }
 
-  it('0. verifies zero new migrations (002-021 only) and unchanged RBAC catalogue', async () => {
+  it('0. verifies required Stage 3.2 migrations (015, 021) are applied cleanly and RBAC catalogue is unchanged', async () => {
     const status = await getMigrationStatus(pool);
     expect(status.pending).toHaveLength(0);
     expect(status.checksumMismatches).toHaveLength(0);
-    expect(status.applied[status.applied.length - 1]).toBe(
-      '021_workplace_hardening_and_deactivation_reviews.sql'
-    );
+    expect(status.applied).toContain('015_workplace_legacy_reconciliation_m2b.sql');
+    expect(status.applied).toContain('021_workplace_hardening_and_deactivation_reviews.sql');
     expect(MANAGER_PERMISSION_CATALOGUE).toHaveLength(27);
     expect(MANAGER_PERMISSION_IDS.size).toBe(27);
   });

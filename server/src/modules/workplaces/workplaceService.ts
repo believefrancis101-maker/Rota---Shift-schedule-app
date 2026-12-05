@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type { PoolClient } from 'pg';
+import { recordAuditEvent } from '../audit/auditService.js';
 
 export type WorkplaceStatus = 'ACTIVE' | 'INACTIVE';
 export type WorkplaceRelationshipType = 'STAFF_PRIMARY' | 'STAFF_AUTHORIZED' | 'MANAGER_SCOPE';
@@ -226,6 +227,19 @@ export async function createTeamWorkplace(
       type: 'WORKPLACE_CREATED',
       details: { workplaceId: workplace.id, name: workplace.name, status: workplace.status },
     });
+    await recordAuditEvent(client, {
+      teamId,
+      eventType: 'WORKPLACE_CREATED',
+      visibility: 'ADMIN_ONLY',
+      actorUserId,
+      actorRole: 'OWNER',
+      workplaceId: workplace.id,
+      workplaceName: workplace.name,
+      resourceType: 'workplace',
+      resourceId: workplace.id,
+      outcome: 'SUCCESS',
+      after: { id: workplace.id, name: workplace.name, status: workplace.status },
+    });
     return workplace;
   } catch (err: any) {
     if (err?.code === '23505') {
@@ -281,6 +295,20 @@ export async function renameTeamWorkplace(
         type: 'WORKPLACE_UPDATED',
         details: { workplaceId: updated.id, previousName: previous.name, name: updated.name },
       });
+      await recordAuditEvent(client, {
+        teamId,
+        eventType: 'WORKPLACE_RENAMED',
+        visibility: 'ADMIN_ONLY',
+        actorUserId,
+        actorRole: 'OWNER',
+        workplaceId: updated.id,
+        workplaceName: updated.name,
+        resourceType: 'workplace',
+        resourceId: updated.id,
+        outcome: 'SUCCESS',
+        before: { name: previous.name },
+        after: { name: updated.name },
+      });
     }
     return updated;
   } catch (err: any) {
@@ -334,6 +362,20 @@ export async function activateTeamWorkplace(
     actorId: actorUserId,
     type: 'WORKPLACE_ACTIVATED',
     details: { workplaceId: activated.id, name: activated.name },
+  });
+  await recordAuditEvent(client, {
+    teamId,
+    eventType: 'WORKPLACE_ACTIVATED',
+    visibility: 'ADMIN_ONLY',
+    actorUserId,
+    actorRole: 'OWNER',
+    workplaceId: activated.id,
+    workplaceName: activated.name,
+    resourceType: 'workplace',
+    resourceId: activated.id,
+    outcome: 'SUCCESS',
+    before: { status: current.status },
+    after: { status: activated.status },
   });
   return { workplace: activated, alreadyActive: false };
 }
@@ -783,6 +825,20 @@ export async function applyWorkplaceDeactivationReview(
       reviewId,
       futureShiftsReviewed: currentFutureShifts.length,
     },
+  });
+  await recordAuditEvent(client, {
+    teamId,
+    eventType: 'WORKPLACE_DEACTIVATED',
+    visibility: 'ADMIN_ONLY',
+    actorUserId,
+    actorRole: 'OWNER',
+    workplaceId,
+    workplaceName: workplace.name,
+    resourceType: 'workplace',
+    resourceId: workplaceId,
+    outcome: 'SUCCESS',
+    before: { status: workplace.status },
+    after: { status: 'INACTIVE', reviewId, futureShiftsReviewed: currentFutureShifts.length },
   });
 
   return {

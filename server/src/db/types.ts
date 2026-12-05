@@ -478,6 +478,36 @@ export interface ShiftDisputesTable {
   updated_at: TimestampCol;
 }
 
+export interface AuditEventsTable {
+  id: string;
+  team_id: string;
+  event_type: string;
+  schema_version: Generated<number>;
+  occurred_at: Generated<Date>;
+  recorded_at: Generated<Date>;
+  visibility: Generated<'PERSONAL_AND_ADMIN' | 'PERSONAL_ONLY' | 'ADMIN_ONLY'>;
+  actor_user_id: string | null;
+  actor_membership_id: string | null;
+  actor_role: string | null;
+  subject_user_id: string | null;
+  subject_membership_id: string | null;
+  workplace_id: string | null;
+  workplace_name: string | null;
+  shift_id: string | null;
+  resource_type: string | null;
+  resource_id: string | null;
+  outcome: Generated<'SUCCESS' | 'FAILURE' | 'DENIED' | 'PARTIAL' | 'INFO'>;
+  reason_code: string | null;
+  reason_text: string | null;
+  before_json: Record<string, any> | null;
+  after_json: Record<string, any> | null;
+  metadata_json: Generated<Record<string, any>>;
+  correlation_id: string | null;
+  request_id: string | null;
+  idempotency_key: string | null;
+  corrects_event_id: string | null;
+}
+
 export interface ActivityFeedTable {
   id: string;
   team_id: string;
@@ -575,6 +605,7 @@ export interface RotaDatabase {
   absence_reports: AbsenceReportsTable;
   shift_swaps: ShiftSwapsTable;
   shift_disputes: ShiftDisputesTable;
+  audit_events: AuditEventsTable;
   activity_feed: ActivityFeedTable;
   user_settings: UserSettingsTable;
   push_tokens: PushTokensTable;

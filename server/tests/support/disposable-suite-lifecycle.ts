@@ -99,7 +99,8 @@ export interface DisposableSuiteHarnessOptions {
     | 'payment-integration'
     | 'stage3-1-hardening'
     | 'stage3-2-workplaces'
-    | 'stage3-2-reconciliation';
+    | 'stage3-2-reconciliation'
+    | 'stage3-3-audit';
   readonly tempDbPrefix: string;
 }
 

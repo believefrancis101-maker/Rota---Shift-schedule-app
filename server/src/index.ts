@@ -28,6 +28,8 @@ import {
 import { registerScheduleBuilderRoutes } from './modules/schedules/scheduleBuilderRoutes.js';
 import { registerWorkplaceRoutes } from './modules/workplaces/workplaceRoutes.js';
 import { registerReconciliationRoutes } from './modules/workplaces/reconciliationRoutes.js';
+import { registerAuditRoutes } from './modules/audit/auditRoutes.js';
+import { recordAuditEvent } from './modules/audit/auditService.js';
 import {
   calculateProration,
   PLANS,
@@ -4480,43 +4482,76 @@ app.put('/api/teams/:teamId/members/:userId/manager-permissions', authenticate, 
   const ownerOnlyRequested = requested.filter(p => OWNER_ONLY_PERMISSION_IDS.has(p));
   if (ownerOnlyRequested.length > 0) { res.status(403).json({ error: 'Owner-only permissions cannot be granted as Manager permissions.', code: 'PERMISSION_REQUIRED', ownerOnlyPermissions: ownerOnlyRequested }); return; }
 
-  const client = await primaryPool.connect();
   try {
-    await client.query('BEGIN');
-    const mRes = await client.query(
-      `SELECT id, role, membership_status FROM team_memberships WHERE team_id = $1 AND user_id = $2 FOR UPDATE`,
-      [teamId, userId]
-    );
-    if ((mRes.rowCount ?? 0) === 0) { await client.query('ROLLBACK'); res.status(404).json({ error: 'Membership not found.' }); return; }
-    const m = mRes.rows[0];
-    const role = String(m.role || '').toUpperCase();
-    const status = String(m.membership_status || '').toUpperCase();
-    if (role !== 'MANAGER') { await client.query('ROLLBACK'); res.status(400).json({ error: 'Target member is not a Manager.' }); return; }
-    if (status !== 'ACTIVE') { await client.query('ROLLBACK'); res.status(409).json({ error: 'Target Manager membership is not active.' }); return; }
-
-    const membershipId = String(m.id);
-    await client.query(`DELETE FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2`, [teamId, membershipId]);
-    for (const perm of requested) {
-      await client.query(
-        `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, granted_by, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
-         ON CONFLICT (team_id, membership_id, permission_id) DO UPDATE SET granted_by = EXCLUDED.granted_by, updated_at = NOW()`,
-        [crypto.randomUUID(), teamId, membershipId, perm, actorId]
+    const result = await withTenantPgClient(teamId, async (client) => {
+      const mRes = await client.query(
+        `SELECT id, role, membership_status, manager_permissions_configured, assigned_branch
+         FROM team_memberships WHERE team_id = $1 AND user_id = $2 FOR UPDATE`,
+        [teamId, userId]
       );
-    }
-    await client.query(
-      `UPDATE team_memberships SET manager_permissions_configured = TRUE, manager_permissions_configured_at = NOW(), manager_permissions_configured_by = $3, updated_at = NOW()
-       WHERE team_id = $1 AND id = $2`,
-      [teamId, membershipId, actorId]
-    );
-    await client.query('COMMIT');
-    res.json({ success: true, teamId, userId, membershipId, managerPermissionsConfigured: true, permissions: requested });
+      if ((mRes.rowCount ?? 0) === 0) return { status: 404 as const, body: { error: 'Membership not found.' } };
+      const m = mRes.rows[0];
+      const role = String(m.role || '').toUpperCase();
+      const status = String(m.membership_status || '').toUpperCase();
+      if (role !== 'MANAGER') return { status: 400 as const, body: { error: 'Target member is not a Manager.' } };
+      if (status !== 'ACTIVE') return { status: 409 as const, body: { error: 'Target Manager membership is not active.' } };
+
+      const membershipId = String(m.id);
+      const prevPermsRes = await client.query<{ permission_id: string }>(
+        `SELECT permission_id FROM membership_permission_grants
+         WHERE team_id = $1 AND membership_id = $2 ORDER BY permission_id ASC`,
+        [teamId, membershipId]
+      );
+      const previousPermissions = prevPermsRes.rows.map((r) => String(r.permission_id));
+
+      await client.query(`DELETE FROM membership_permission_grants WHERE team_id = $1 AND membership_id = $2`, [teamId, membershipId]);
+      for (const perm of requested) {
+        await client.query(
+          `INSERT INTO membership_permission_grants (id, team_id, membership_id, permission_id, granted_by, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+           ON CONFLICT (team_id, membership_id, permission_id) DO UPDATE SET granted_by = EXCLUDED.granted_by, updated_at = NOW()`,
+          [crypto.randomUUID(), teamId, membershipId, perm, actorId]
+        );
+      }
+      await client.query(
+        `UPDATE team_memberships SET manager_permissions_configured = TRUE, manager_permissions_configured_at = NOW(), manager_permissions_configured_by = $3, updated_at = NOW()
+         WHERE team_id = $1 AND id = $2`,
+        [teamId, membershipId, actorId]
+      );
+
+      await recordAuditEvent(client, {
+        teamId,
+        eventType: 'MANAGER_PERMISSIONS_UPDATED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId: actorId,
+        actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+        actorRole: 'OWNER',
+        subjectUserId: userId,
+        subjectMembershipId: membershipId,
+        workplaceName: m.assigned_branch ? String(m.assigned_branch) : null,
+        resourceType: 'team_membership',
+        resourceId: membershipId,
+        outcome: 'SUCCESS',
+        requestId: (req as any).requestId ?? null,
+        before: {
+          managerPermissionsConfigured: m.manager_permissions_configured === true,
+          permissions: previousPermissions,
+        },
+        after: {
+          managerPermissionsConfigured: true,
+          permissions: requested,
+        },
+      });
+
+      return {
+        status: 200 as const,
+        body: { success: true, teamId, userId, membershipId, managerPermissionsConfigured: true, permissions: requested },
+      };
+    });
+    res.status(result.status).json(result.body);
   } catch (err: any) {
-    try { await client.query('ROLLBACK'); } catch {}
     console.error('PUT manager-permissions failed:', err?.message || err);
     res.status(503).json({ error: 'Database unavailable while updating manager permissions.', code: 'DB_UNAVAILABLE' });
-  } finally {
-    client.release();
   }
 });
 
@@ -7306,6 +7341,14 @@ registerWorkplaceRoutes(app, {
 });
 
 registerReconciliationRoutes(app, {
+  authenticate,
+  enforceTenantIsolation,
+  requireActiveWorkspace,
+  requireOrgAccess,
+  markUserWrite,
+});
+
+registerAuditRoutes(app, {
   authenticate,
   enforceTenantIsolation,
   requireActiveWorkspace,

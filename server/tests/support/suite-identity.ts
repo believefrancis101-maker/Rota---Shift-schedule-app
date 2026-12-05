@@ -1,7 +1,7 @@
 import path from 'node:path';
 
 export const STABLE_DB_PORT = '5435';
-export const DISPOSABLE_DB_PORTS = ['5436', '5437', '5438', '5439', '5441', '5442', '5443', '5444'] as const;
+export const DISPOSABLE_DB_PORTS = ['5436', '5437', '5438', '5439', '5441', '5442', '5443', '5444', '5445'] as const;
 
 export type DisposableDbPort = (typeof DISPOSABLE_DB_PORTS)[number];
 export type DbKind = 'stable' | 'disposable';
@@ -93,6 +93,15 @@ export const DB_SUITES = [
     allowedPorts: ['5444'],
     fullMigrationReplay: true,
     disposablePort: '5444',
+  },
+  {
+    key: 'stage3-3-audit',
+    project: 'db-stage3-3',
+    file: 'stage3-3-audit.test.ts',
+    primaryPort: '5445',
+    allowedPorts: ['5445'],
+    fullMigrationReplay: true,
+    disposablePort: '5445',
   },
   {
     key: 'availability',

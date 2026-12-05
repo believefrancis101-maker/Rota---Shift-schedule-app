@@ -160,6 +160,7 @@ describe('disposable PostgreSQL bootstrap safety', () => {
       'stage3-1-hardening': '5442',
       'stage3-2-workplaces': '5443',
       'stage3-2-reconciliation': '5444',
+      'stage3-3-audit': '5445',
     };
 
     for (const [suiteKey, port] of Object.entries(expected)) {

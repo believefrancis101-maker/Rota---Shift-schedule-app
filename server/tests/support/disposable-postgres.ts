@@ -51,6 +51,7 @@ const DISPOSABLE_RESOURCE_NAMES: Readonly<Record<string, DisposableResourceName>
   'stage3-1-hardening': { container: 'rota-postgres-mig-s31', volume: 'rota_mig_s31_data' },
   'stage3-2-workplaces': { container: 'rota-postgres-mig-s32', volume: 'rota_mig_s32_data' },
   'stage3-2-reconciliation': { container: 'rota-postgres-mig-s32r', volume: 'rota_mig_s32r_data' },
+  'stage3-3-audit': { container: 'rota-postgres-mig-s33', volume: 'rota_mig_s33_data' },
 };
 
 export interface DisposablePostgresConfig {
