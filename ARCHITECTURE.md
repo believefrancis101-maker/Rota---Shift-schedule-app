@@ -36,16 +36,18 @@ flowchart TD
         Gateway_Tier <--> REDIS
     end
 
-    subgraph Async_Worker_Tier["Asynchronous Queue Tier (BullMQ)"]
-        BULL["BullMQ Job Queue (Redis Engine)"]
+    subgraph Async_Worker_Tier["Asynchronous Queue Tier"]
+        BULL["BullMQ Job Queue (Redis Engine)\n- notifications only"]
         W_NOTIF["Push Notification Worker\n- Enforces Quiet Hours (e.g. 22:00-06:00)\n- Timezone Calculation\n- Expo Push API Dispatch\n- Invalid Token Pruning"]
-        W_PAY["Paystack Webhook Worker\n- Signature Verification (HMAC-SHA512)\n- Deduplication via processed_webhooks\n- Immutable Ledger Insertion"]
+        W_PAY["Flutterwave v3 Payment Worker (DB-backed payment_jobs) — DESIGNED, NOT MOUNTED\n- verif-hash exact shared secret + transaction re-verification\n- webhook_events inbox + processed_webhooks terminal dedupe\n- Immutable Ledger Insertion\n- Paystack is historical; no active route"]
         
-        Gateway_Tier -->|Enqueue Non-Blocking Jobs| BULL
+        Gateway_Tier -->|Non-payment jobs| BULL
         BULL --> W_NOTIF
-        BULL --> W_PAY
+        Gateway_Tier -->|Payment jobs: PostgreSQL SKIP LOCKED| W_PAY
     end
 ```
+
+> **Current status note:** The Flutterwave provider adapter, payment migrations, and DB test harness exist, but no `/api/webhooks/flutterwave` route, checkout/intent service, payment worker, or entitlement sync is mounted yet. The `W_PAY` node above is the target Phase B design, not a running component.
 
 ---
 

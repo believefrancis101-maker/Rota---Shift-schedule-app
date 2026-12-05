@@ -53,7 +53,8 @@ Offset pagination (`LIMIT 20 OFFSET 20`) relies on counting rows from the beginn
 ---
 
 ### Question 5: The payment provider sends the same webhook three times. What happens?
-**Answer**:
+**Note**: This worked example is **legacy Paystack** and is retained for reasoning only; the Paystack webhook route is retired. In the active Flutterwave v3 design, `verif-hash` is an exact shared secret (not an HMAC), every event is re-verified with `GET /v3/transactions/{id}/verify`, receipt is stored in `webhook_events`, and `processed_webhooks` is written only after successful transactional fulfilment.
+**Answer (legacy example)**:
 1. **Verification**: All three requests pass HMAC-SHA512 signature verification.
 2. **First Webhook**:
    - The server inspects `processed_webhooks` for `event_id = paystack_REF123`.

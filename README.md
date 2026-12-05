@@ -2,8 +2,8 @@
 
 > **A mission-critical shift scheduling and workforce management mobile platform built with Expo React Native, Node.js, PostgreSQL with connection pooling & 2-shard horizontal routing, Redis caching, BullMQ background queues, and an integer-floor seat proration engine.**
 
-[![Test Suite](https://img.shields.io/badge/tests-12%20passed-brightgreen.svg)]()
-[![Proration Coverage](https://img.shields.io/badge/proration%20tests-8%20scenarios-blue.svg)]()
+[![Unit Tests](https://img.shields.io/badge/unit%20tests-174%20passed-brightgreen.svg)]()
+[![Proration Coverage](https://img.shields.io/badge/proration%20tests-18%20scenarios-blue.svg)]()
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.5-blue.svg)]()
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20(Pooled%20%2B%20Sharded)-336791.svg)]()
 
@@ -27,9 +27,9 @@ In production mobile applications, payment architecture is strictly governed by 
 1. **Digital Subscription Classification (Rota)**:
    - Rota sells digital workforce software subscriptions (`STARTER`, `TEAM`, `BUSINESS`).
    - Under Apple & Google policies, digital subscriptions consumed within the app must use **Apple In-App Purchase (StoreKit)** and **Google Play Billing** (taking 15% to 30% commission).
-   - Direct payment processors (such as Paystack or Stripe) for digital subscriptions inside the native app binary result in immediate app rejection.
+   - Direct payment processors (such as Flutterwave, Paystack or Stripe) for digital subscriptions inside the native app binary result in immediate app rejection.
    - **Production Industry Solutions**:
-     - *Reader App / Web Billing*: Business owners manage subscriptions and seat upgrades on the web dashboard (via Paystack/Stripe), while the mobile app allows free login and staff scheduling.
+     - *Web Billing (approved direction)*: Owners manage subscriptions and seat upgrades in a web dashboard using a hosted **Flutterwave v3** checkout opened in the browser. The mobile app only reads authoritative server state; it never collects card data or decides payment success. Paystack is historical and has no active route.
      - *Hybrid StoreKit Engine*: Integrating RevenueCat or custom StoreKit 2 wrappers for native mobile checkout while synchronizing entitlements via webhooks to the server ledger.
 
 2. **Physical Services Exemption (Contrast with Matinee)**:
@@ -71,7 +71,7 @@ docker compose up -d
 
 ### 2. Install Server Dependencies & Run Verified Tests
 ```bash
-cd rota/server
+cd server
 npm install
 npm test
 ```
