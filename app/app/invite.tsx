@@ -30,8 +30,16 @@ import { API_BASE_URL } from '../utils/api';
 export default function InviteLandingScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ token?: string; code?: string; email?: string }>();
-  const { user, accessToken, isLoading, loadFromSecureStore, setAuth, upsertMembership } =
-    useAuthStore();
+  const {
+    user,
+    accessToken,
+    isLoading,
+    loadFromSecureStore,
+    setAuth,
+    upsertMembership,
+    setMemberships,
+    switchOrganization,
+  } = useAuthStore();
   const { resolveInviteLink, joinCompanyByInvite, syncFromServer } = useScheduleStore();
 
   const [resolving, setResolving] = useState(true);
@@ -79,23 +87,49 @@ export default function InviteLandingScreen() {
     setSubmitting(true);
     setFormError(null);
     try {
+      const hadActiveOrg = Boolean((user.teamId || '').trim());
       const res = await joinCompanyByInvite(
         preview.inviteCode,
         user.name || fullName || 'Team Member',
         preview.email || user.email,
-        accessToken || undefined
+        accessToken || undefined,
+        preview.inviteToken
       );
+      const connected = Boolean(preview.inviteToken) && res.membershipStatus === 'ACTIVE';
       await upsertMembership({
         teamId: res.teamId,
         teamName: res.companyName,
-        role: preview.mode === 'PERSONAL' ? preview.role : res.role,
-        membershipStatus: preview.mode === 'PERSONAL' ? 'ACTIVE' : res.membershipStatus,
+        role: res.role,
+        membershipStatus: connected ? 'ACTIVE' : 'PENDING',
         joinedAt: new Date().toISOString(),
       });
+      if (accessToken && !accessToken.startsWith('demo_')) {
+        await syncFromServer(
+          accessToken,
+          'STAFF',
+          '',
+          user.name || fullName || 'Team Member',
+          setMemberships
+        );
+        if (connected && !hadActiveOrg && res.teamId) {
+          const switched = await switchOrganization(res.teamId);
+          const nextToken = useAuthStore.getState().accessToken;
+          if (nextToken && !nextToken.startsWith('demo_') && switched.teamId === res.teamId) {
+            await syncFromServer(
+              nextToken,
+              switched.role,
+              switched.teamId,
+              user.name || fullName || 'Team Member'
+            );
+          }
+        }
+      }
       Alert.alert(
-        preview.mode === 'PERSONAL' ? 'Company Added!' : 'Join Request Submitted',
-        preview.mode === 'PERSONAL'
-          ? `Your account is now connected to ${res.companyName} and shifts are synced to your unified dashboard.`
+        connected ? 'Company Added!' : 'Join Request Submitted',
+        connected
+          ? hadActiveOrg
+            ? `${res.companyName} has been added to your workspaces. Switch to it from your workspace switcher whenever you're ready.`
+            : `Your account is now connected to ${res.companyName} and shifts are synced to your unified dashboard.`
           : `Request sent to ${res.companyName} for admin approval.`,
         [{ text: 'Open Dashboard', onPress: () => router.replace('/(tabs)') }]
       );
@@ -106,9 +140,14 @@ export default function InviteLandingScreen() {
     }
   };
 
-  // New user activating a Targeted Personal Invite (Name + Email pre-filled, only Password needed!)
+  // New user activating a server-issued Targeted Personal Invite
   const handleActivatePersonalAccount = async () => {
     if (!preview || !preview.email) return;
+
+    if (preview.mode === 'PERSONAL' && !preview.inviteToken) {
+      setFormError('This personal invitation link is missing its secure token. Ask for a fresh invite.');
+      return;
+    }
 
     const nErr = validateRequiredText(fullName, 'Full name', 2);
     const pErr = validatePassword(password, true);
@@ -134,6 +173,7 @@ export default function InviteLandingScreen() {
           name: fullName.trim(),
           accountType: 'WORKER',
           inviteCode: preview.inviteCode,
+          ...(preview.inviteToken ? { inviteToken: preview.inviteToken } : {}),
         }),
       });
       const data = await res.json();
@@ -144,38 +184,7 @@ export default function InviteLandingScreen() {
       await syncFromServer(data.accessToken, data.user.role, data.user.teamId, data.user.name);
       router.replace('/(tabs)');
     } catch (err: any) {
-      if (err.message && err.message !== 'Network request failed' && !err.message.includes('Failed to fetch')) {
-        setFormError(err.message);
-        setSubmitting(false);
-        return;
-      }
-
-      // Offline fallback: activate locally as ACTIVE with pre-registered profile
-      await joinCompanyByInvite(preview.inviteCode, fullName.trim(), preview.email);
-      await setAuth(
-        {
-          id: `usr_${Date.now()}`,
-          teamId: preview.teamId,
-          teamName: preview.teamName,
-          email: preview.email,
-          name: fullName.trim(),
-          role: preview.role,
-          skillArea: preview.skillArea,
-          membershipStatus: 'ACTIVE',
-          memberships: [
-            {
-              teamId: preview.teamId,
-              teamName: preview.teamName,
-              role: preview.role,
-              membershipStatus: 'ACTIVE',
-              joinedAt: new Date().toISOString(),
-            },
-          ],
-        },
-        'demo_access_token_jwt',
-        'demo_refresh_token'
-      );
-      router.replace('/(tabs)');
+      setFormError(err.message || 'Could not activate invite.');
     } finally {
       setSubmitting(false);
     }
@@ -289,7 +298,11 @@ export default function InviteLandingScreen() {
             <View style={styles.badgePill}>
               <Ionicons name="checkmark-circle" size={13} color="#FFFFFF" style={{ marginRight: 5 }} />
               <Text style={styles.badgePillText}>
-                {preview.mode === 'PERSONAL' ? 'VERIFIED PERSONAL INVITE' : 'JOIN COMPANY ROTA'}
+                {preview.mode === 'PERSONAL' && preview.inviteToken
+                  ? 'VERIFIED PERSONAL INVITE'
+                  : preview.mode === 'PERSONAL'
+                    ? 'PERSONAL INVITE'
+                    : 'JOIN COMPANY ROTA'}
               </Text>
             </View>
 
@@ -346,7 +359,7 @@ export default function InviteLandingScreen() {
                     <ActivityIndicator color="#FFFFFF" />
                   ) : (
                     <Text style={styles.primaryBtnText}>
-                      {preview.mode === 'PERSONAL'
+                      {preview.mode === 'PERSONAL' && preview.inviteToken
                         ? 'Accept & Add to My Dashboard'
                         : `Request to Join ${preview.teamName}`}
                     </Text>

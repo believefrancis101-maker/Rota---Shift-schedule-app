@@ -51,18 +51,18 @@ export default function JoinTeamScreen() {
         user?.email,
         accessToken || undefined
       );
+      // Manual code entry is never personal invitation proof; it only queues a pending request.
+      const joinedStatus: 'PENDING' = 'PENDING';
       await upsertMembership({
         teamId: result.teamId,
         teamName: result.companyName,
         role: result.role,
-        membershipStatus: result.membershipStatus,
+        membershipStatus: joinedStatus,
         joinedAt: new Date().toISOString(),
       });
       Alert.alert(
-        result.membershipStatus === 'ACTIVE' ? 'Joined Company Rota!' : 'Join Request Submitted',
-        result.membershipStatus === 'ACTIVE'
-          ? `Your account is now connected to ${result.companyName}. All your shifts across companies appear on one dashboard.`
-          : `Your join request to ${result.companyName} is pending admin approval. Once approved, their shifts will appear automatically alongside your other companies.`,
+        'Join Request Submitted',
+        `Your join request to ${result.companyName} is pending admin approval. Once approved, their shifts will appear automatically alongside your other companies.`,
         [{ text: 'View Dashboard', onPress: () => router.replace('/(tabs)') }]
       );
     } catch (err: any) {
@@ -103,20 +103,20 @@ export default function JoinTeamScreen() {
             </View>
             <Text style={styles.introTitle}>Add Another Workplace</Text>
             <Text style={styles.introText}>
-              Already on Rota? Paste the invite link or company code from another employer to
-              manage all your shifts in one dashboard — no new signup required.
+              Already on Rota? Enter a company invite code from another employer to request access.
+              A manager must approve the request before shifts appear in your dashboard.
             </Text>
           </View>
 
           {/* Input Card */}
           <View style={styles.formCard}>
             <FormErrorBanner message={formError} />
-            <Text style={styles.inputLabel}>Company Invitation Code or Token *</Text>
+            <Text style={styles.inputLabel}>Company Invite Code *</Text>
             <View style={[styles.inputWrap, codeError && styles.inputWrapError]}>
               <Ionicons name="key-outline" size={18} color={codeError ? '#DC2626' : '#64748B'} style={{ marginRight: 10 }} />
               <TextInput
                 style={styles.codeTextInput}
-                placeholder="Enter invite code or paste link"
+                placeholder="Enter company invite code"
                 placeholderTextColor="#94A3B8"
                 autoCapitalize="characters"
                 value={inviteCode}
@@ -155,7 +155,7 @@ export default function JoinTeamScreen() {
             >
               <Ionicons name="log-in-outline" size={18} color="#FFFFFF" style={{ marginRight: 6 }} />
               <Text style={styles.primaryJoinBtnText}>
-                {joinLoading ? 'Verifying Invite...' : 'Join Company Schedule'}
+                {joinLoading ? 'Submitting Request...' : 'Request to Join Schedule'}
               </Text>
             </TouchableOpacity>
           </View>

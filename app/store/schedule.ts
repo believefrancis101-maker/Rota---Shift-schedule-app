@@ -1,7 +1,16 @@
 import { create } from 'zustand';
 import { API_BASE_URL } from '../utils/api';
-import { useAuthStore } from './auth';
-import { resolveSampleOrgByInviteCode, type SampleOrganizationBundle } from '../fixtures/sampleOrgs';
+import {
+  getActiveOrgRole,
+  getAuthSessionGeneration,
+  registerOrgLifecycleHandlers,
+  useAuthStore,
+} from './auth';
+import {
+  SAMPLE_ORGANIZATIONS,
+  resolveSampleOrgByInviteCode,
+  type SampleOrganizationBundle,
+} from '../fixtures/sampleOrgs';
 import { COPY } from '../constants/copy';
 import { PUBLIC_PLAN_CONFIG } from '../constants/plans';
 
@@ -149,6 +158,8 @@ export interface TeamMemberItem {
 export interface PersonalInviteRecord {
   id: string;
   token: string;
+  /** True only when the raw token was issued by the server; offline placeholders are never proof. */
+  serverIssuedToken?: boolean;
   teamId: string;
   teamName: string;
   inviteCode: string;
@@ -166,6 +177,8 @@ export interface PersonalInviteRecord {
 export interface ResolvedInvitePreview {
   valid: boolean;
   mode: 'PERSONAL' | 'UNIVERSAL';
+  /** Raw token from the deep link; never returned by the server resolve endpoint. */
+  inviteToken?: string;
   teamId: string;
   teamName: string;
   inviteCode: string;
@@ -830,6 +843,8 @@ interface ScheduleState {
     fullName?: string;
     skillArea?: string;
     role: 'MANAGER' | 'STAFF';
+    token?: string;
+    serverIssuedToken?: boolean;
   }[];
   swapOffers: PeerSwapOffer[];
   disputes: ShiftDisputeItem[];
@@ -896,8 +911,7 @@ interface ScheduleState {
   copyPreviousWeekToDraft: (targetWeekStart: string, accessToken?: string) => Promise<number>;
   markActivityRead: (ids: string[]) => void;
   setScrollPosition: (tab: 'home' | 'schedule' | 'team' | 'inbox', y: number) => void;
-  activatePlan: (plan: PlanTier, totalSeats?: number) => void;
-  setDemoTrialState: (mode: 'NORMAL_TRIAL' | 'REMINDER_TRIAL' | 'EXPIRED' | 'ACTIVE') => void;
+  setDemoTrialState: (mode: 'NORMAL_TRIAL' | 'REMINDER_TRIAL' | 'EXPIRED') => void;
 
   // Departments, Roles & Shift Templates (per organization)
   addDepartment: (name: string, category?: string) => void;
@@ -922,6 +936,7 @@ interface ScheduleState {
   archiveShiftTemplate: (templateId: string) => void;
   restoreShiftTemplate: (templateId: string) => void;
   loadSampleOrganization: (org: SampleOrganizationBundle) => void;
+  initializeDemoSchedule: (org?: SampleOrganizationBundle) => void;
   updateUserSettings: (updates: Partial<UserNotificationSettings>) => void;
 
   // Company Actions
@@ -979,7 +994,20 @@ interface ScheduleState {
   ) => Promise<void>;
   resolveInviteLink: (params: { token?: string; code?: string }) => Promise<ResolvedInvitePreview>;
   lookupPendingInvitesByEmail: (email: string) => Promise<PersonalInviteRecord[]>;
-  approveMember: (memberId: string, accessToken?: string) => Promise<void>;
+  approveMember: (
+    memberId: string,
+    accessToken?: string,
+    approvalDetails?: {
+      relationshipConfirmed?: boolean;
+      relationshipType?: string;
+      relationshipNote?: string;
+      primaryWorkplace?: string;
+      additionalWorkplaces?: string[];
+      department?: string;
+      role?: 'STAFF' | 'MANAGER';
+      position?: string;
+    }
+  ) => Promise<void>;
   rejectMember: (memberId: string, accessToken?: string) => Promise<void>;
   approveSwap: (
     shiftId: string,
@@ -1099,7 +1127,8 @@ interface ScheduleState {
     inviteCode: string,
     userName?: string,
     userEmail?: string,
-    accessToken?: string
+    accessToken?: string,
+    inviteToken?: string
   ) => Promise<{
     success: boolean;
     companyName: string;
@@ -1133,6 +1162,7 @@ interface ScheduleState {
     accessToken?: string,
     userId?: string
   ) => Promise<void>;
+  invalidateForOrganization: (nextTeamId: string, nextTeamName?: string) => void;
   clearSchedule: () => void;
   resetToDemoSchedule: () => void;
 }
@@ -1209,6 +1239,81 @@ const INITIAL_SWAP_OFFERS: PeerSwapOffer[] = [];
 const INITIAL_ACTIVITY_FEED: TeamActivityItem[] = [];
 
 const INITIAL_DISPUTES: ShiftDisputeItem[] = [];
+
+const EMPTY_AVAILABILITY_TEMPLATE: DayAvailability[] = [
+  { dayIndex: 0, dayName: 'Monday', isAvailable: false, preferredWindow: 'ALL' },
+  { dayIndex: 1, dayName: 'Tuesday', isAvailable: false, preferredWindow: 'ALL' },
+  { dayIndex: 2, dayName: 'Wednesday', isAvailable: false, preferredWindow: 'ALL' },
+  { dayIndex: 3, dayName: 'Thursday', isAvailable: false, preferredWindow: 'ALL' },
+  { dayIndex: 4, dayName: 'Friday', isAvailable: false, preferredWindow: 'ALL' },
+  { dayIndex: 5, dayName: 'Saturday', isAvailable: false, preferredWindow: 'ALL' },
+  { dayIndex: 6, dayName: 'Sunday', isAvailable: false, preferredWindow: 'ALL' },
+];
+
+let latestSyncRequestSeq = 0;
+let latestRequestsBundleSeq = 0;
+
+function filterAvailabilityByOrg(
+  map: Record<string, DayAvailability[]>,
+  orgId: string
+): Record<string, DayAvailability[]> {
+  if (!orgId) return {};
+  const prefix = `${orgId}::`;
+  const filtered: Record<string, DayAvailability[]> = {};
+  for (const [k, v] of Object.entries(map || {})) {
+    if (k.startsWith(prefix)) {
+      filtered[k] = v;
+    }
+  }
+  return filtered;
+}
+
+function buildClearedOrgSlice(nextTeamId = '', nextCompanyName = '') {
+  return {
+    teamId: nextTeamId,
+    companyName: nextCompanyName,
+    inviteCode: '',
+    plan: PUBLIC_PLAN_CONFIG.defaultTrialTier,
+    seatsLimit: PUBLIC_PLAN_CONFIG.trialSeats,
+    subscriptionStatus: 'TRIALING' as SubscriptionStatus,
+    trialEndsAt: new Date(Date.now() + PUBLIC_PLAN_CONFIG.trialDays * 24 * 60 * 60 * 1000).toISOString(),
+    departments: [] as string[],
+    departmentItems: [] as Department[],
+    orgRoles: [] as OrgRole[],
+    shiftTemplates: [] as ShiftTemplate[],
+    shifts: [] as ShiftScheduleItem[],
+    teamMembers: [] as TeamMemberItem[],
+    localPersonalInvites: [] as PersonalInviteRecord[],
+    incomingPersonalInvites: [] as ScheduleState['incomingPersonalInvites'],
+    swapOffers: [] as PeerSwapOffer[],
+    disputes: [] as ShiftDisputeItem[],
+    activityFeed: [] as TeamActivityItem[],
+    timeEntries: [] as TimeEntryItem[],
+    availability: EMPTY_AVAILABILITY_TEMPLATE.map((d) => ({ ...d })),
+    employeeAvailabilityByKey: {} as Record<string, DayAvailability[]>,
+    availabilityHistory: [] as ScheduleState['availabilityHistory'],
+    availabilityRequests: [] as AvailabilityChangeRequestItem[],
+    leaveRequests: [] as TimeOffRequestItem[],
+    absenceReports: [] as AbsenceReportItem[],
+    schedulingRules: {
+      defaultTargetWorkingDays: null,
+      defaultMaxWorkingDays: null,
+      defaultWeeklyHoursLimit: null,
+      defaultMinRestHours: null,
+    },
+    staffingRequirementsByWeek: {} as ScheduleState['staffingRequirementsByWeek'],
+    builderIssues: [] as ScheduleState['builderIssues'],
+    builderMemberStats: [] as ScheduleState['builderMemberStats'],
+    builderCoverage: [] as ScheduleState['builderCoverage'],
+    hasSyncedOnce: false,
+    syncStatus: 'IDLE' as const,
+    syncError: null as string | null,
+    unitsConfigured: false,
+    schedulePublished: false,
+    selectedDepartment: 'ALL',
+    selectedBranch: 'ALL',
+  };
+}
 
 function assertWorkspaceWritable(state: ScheduleState) {
   const info = getTrialStatusInfo(state.subscriptionStatus, state.trialEndsAt);
@@ -1533,17 +1638,6 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
       scrollPositions: { ...s.scrollPositions, [tab]: Math.max(0, y) },
     })),
 
-  activatePlan: (plan, totalSeats) => {
-    const cfg = PLAN_CONFIGS[plan];
-    const requested = totalSeats ?? cfg.includedSeats;
-    const clampedSeats = cfg.maxSeatsHardCap ? Math.min(requested, cfg.maxSeatsHardCap) : Math.max(cfg.includedSeats, requested);
-    set({
-      plan,
-      seatsLimit: clampedSeats,
-      subscriptionStatus: 'ACTIVE',
-    });
-  },
-
   setDemoTrialState: (mode) => {
     if (mode === 'NORMAL_TRIAL') {
       set({
@@ -1567,10 +1661,12 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
         trialEndsAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
       });
     } else {
+      // No production path may grant paid entitlement locally.
       set({
-        plan: 'TEAM',
-        seatsLimit: 15,
-        subscriptionStatus: 'ACTIVE',
+        plan: PUBLIC_PLAN_CONFIG.defaultTrialTier,
+        seatsLimit: PUBLIC_PLAN_CONFIG.trialSeats,
+        subscriptionStatus: 'TRIALING',
+        trialEndsAt: new Date(Date.now() + PUBLIC_PLAN_CONFIG.trialDays * 24 * 60 * 60 * 1000).toISOString(),
       });
     }
   },
@@ -2330,6 +2426,12 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     });
   },
 
+  initializeDemoSchedule: (org) => {
+    const sample = org || SAMPLE_ORGANIZATIONS[0];
+    if (!sample) return;
+    get().loadSampleOrganization(sample);
+  },
+
   updateUserSettings: (updates) => {
     set((s) => ({
       userSettings: { ...s.userSettings, ...updates },
@@ -2424,68 +2526,121 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
   },
 
   clearForUnassignedWorker: () => {
+    latestSyncRequestSeq += 1;
+    latestRequestsBundleSeq += 1;
     set({
-      teamId: '',
-      companyName: '',
-      inviteCode: '',
-      departments: [],
-      departmentItems: [],
-      orgRoles: [],
-      shiftTemplates: [],
-      shifts: [],
-      teamMembers: [],
-      localPersonalInvites: [],
-      swapOffers: [],
-      disputes: [],
-      activityFeed: [],
-      timeEntries: [],
-      leaveRequests: [],
-      availabilityRequests: [],
-      absenceReports: [],
-      availabilityHistory: [],
-      employeeAvailabilityByKey: {},
+      ...buildClearedOrgSlice('', ''),
+      orgTenantCache: {},
+    });
+  },
+
+  invalidateForOrganization: (nextTeamId, nextTeamName = '') => {
+    latestSyncRequestSeq += 1;
+    latestRequestsBundleSeq += 1;
+    const cleanNextId = nextTeamId.trim();
+    set((s) => {
+      const cleared = buildClearedOrgSlice(cleanNextId, nextTeamName);
+      const resolvedName =
+        nextTeamName || (cleanNextId && s.teamId === cleanNextId ? s.companyName : '');
+      return {
+        ...cleared,
+        ...(cleanNextId ? {} : { orgTenantCache: {} }),
+        companyName: resolvedName,
+      };
     });
   },
 
   syncFromServer: async (accessToken, role, teamId, currentUserName, onMembershipsUpdated) => {
     if (!accessToken || accessToken.startsWith('demo_')) return;
-    const isAdmin = role === 'OWNER' || role === 'MANAGER';
+    const requestSeq = ++latestSyncRequestSeq;
+    const cleanTeamId = (teamId || '').trim();
+    const initialAuthState = useAuthStore.getState();
+    const initialAuthUser = initialAuthState.user;
+    if (!initialAuthUser?.id) {
+      return;
+    }
+    const authCompanyName = initialAuthUser.teamName || '';
+    const initialAuthTeamId = (initialAuthUser.teamId || '').trim();
+    const startAuthToken = initialAuthState.accessToken || null;
+    const startSessionGen = getAuthSessionGeneration();
+    const activeAuthOrgRole = getActiveOrgRole(initialAuthUser, initialAuthTeamId);
+
+    if (startAuthToken && accessToken !== startAuthToken) {
+      return;
+    }
+    if (cleanTeamId && (!initialAuthTeamId || !activeAuthOrgRole || cleanTeamId !== initialAuthTeamId)) {
+      return;
+    }
+
+    const hasActiveAuthOrg = Boolean(initialAuthTeamId && activeAuthOrgRole);
+    const effectiveTeamId = hasActiveAuthOrg ? cleanTeamId : '';
+
+    const isStaleSync = () => {
+      if (requestSeq !== latestSyncRequestSeq) return true;
+      if (startSessionGen !== getAuthSessionGeneration()) return true;
+      const latestAuth = useAuthStore.getState();
+      if (!latestAuth.user || !latestAuth.accessToken) return true;
+      if (latestAuth.user.id !== initialAuthUser.id) return true;
+      if (startAuthToken && latestAuth.accessToken !== startAuthToken) return true;
+      const currentAuthTeamId = (latestAuth.user.teamId || '').trim();
+      if (effectiveTeamId) {
+        if (!currentAuthTeamId || currentAuthTeamId !== effectiveTeamId) return true;
+        if (!getActiveOrgRole(latestAuth.user, effectiveTeamId)) return true;
+      }
+      return Boolean(currentAuthTeamId && effectiveTeamId && currentAuthTeamId !== effectiveTeamId);
+    };
+
+    const prevTeamId = (get().teamId || '').trim();
+    if (prevTeamId !== effectiveTeamId) {
+      latestRequestsBundleSeq += 1;
+      set(buildClearedOrgSlice(effectiveTeamId, effectiveTeamId ? authCompanyName : ''));
+    }
+    const effectiveRole = activeAuthOrgRole || role;
+    const isAdmin = Boolean(effectiveTeamId && (effectiveRole === 'OWNER' || effectiveRole === 'MANAGER'));
     set({ syncStatus: 'LOADING', syncError: null });
     try {
-      if (isAdmin && teamId) {
+      if (isAdmin && effectiveTeamId) {
         const [shiftsRes, membersRes, deptsRes, availRes, timeEntriesRes, timeOffRes, invitesRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/teams/${teamId}/shifts`, {
+          fetch(`${API_BASE_URL}/api/teams/${effectiveTeamId}/shifts`, {
             headers: { Authorization: `Bearer ${accessToken}` },
           }),
-          fetch(`${API_BASE_URL}/api/teams/${teamId}/members`, {
+          fetch(`${API_BASE_URL}/api/teams/${effectiveTeamId}/members`, {
             headers: { Authorization: `Bearer ${accessToken}` },
           }),
-          fetch(`${API_BASE_URL}/api/teams/${teamId}/departments`, {
+          fetch(`${API_BASE_URL}/api/teams/${effectiveTeamId}/departments`, {
             headers: { Authorization: `Bearer ${accessToken}` },
           }).catch(() => null),
-          fetch(`${API_BASE_URL}/api/teams/${teamId}/availability`, {
+          fetch(`${API_BASE_URL}/api/teams/${effectiveTeamId}/availability`, {
             headers: { Authorization: `Bearer ${accessToken}` },
           }).catch(() => null),
-          fetch(`${API_BASE_URL}/api/teams/${teamId}/time-entries`, {
+          fetch(`${API_BASE_URL}/api/teams/${effectiveTeamId}/time-entries`, {
             headers: { Authorization: `Bearer ${accessToken}` },
           }).catch(() => null),
-          fetch(`${API_BASE_URL}/api/teams/${teamId}/time-off`, {
+          fetch(`${API_BASE_URL}/api/teams/${effectiveTeamId}/time-off`, {
             headers: { Authorization: `Bearer ${accessToken}` },
           }).catch(() => null),
-          fetch(`${API_BASE_URL}/api/teams/${teamId}/invites`, {
+          fetch(`${API_BASE_URL}/api/teams/${effectiveTeamId}/invites`, {
             headers: { Authorization: `Bearer ${accessToken}` },
           }).catch(() => null),
         ]);
+        if (isStaleSync()) return;
         if (!shiftsRes.ok && !membersRes.ok) {
+          const isSwitchingOrUnsynced =
+            !get().hasSyncedOnce || (effectiveTeamId !== '' && get().teamId !== effectiveTeamId);
           set({
+            ...(isSwitchingOrUnsynced ? buildClearedOrgSlice(effectiveTeamId, authCompanyName) : {}),
             syncStatus: 'ERROR',
             syncError: 'Could not reach workspace data. Pull down to retry.',
             hasSyncedOnce: true,
           });
           return;
         }
+        const failedRequiredResources: string[] = [];
+        if (!shiftsRes.ok) failedRequiredResources.push('shifts');
+        if (!membersRes.ok) failedRequiredResources.push('members');
         if (shiftsRes.ok) {
           const sData = await shiftsRes.json();
+          if (isStaleSync()) return;
           if (sData.team) {
             set((s) => ({
               teamId: sData.team.id || teamId,
@@ -2566,6 +2721,7 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
         }
         if (membersRes.ok) {
           const mData = await membersRes.json();
+          if (isStaleSync()) return;
           if (Array.isArray(mData.members)) {
             set({
               teamMembers: mData.members.map((m: any) => ({
@@ -2588,12 +2744,13 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
         }
         if (deptsRes && deptsRes.ok) {
           const dData = await deptsRes.json();
+          if (isStaleSync()) return;
           if (Array.isArray(dData.departments)) {
-            const currentLocal = get().departmentItems.filter((d) => d.orgId === teamId);
-            const otherOrgItems = get().departmentItems.filter((d) => d.orgId !== teamId);
+            const currentLocal = get().departmentItems.filter((d) => d.orgId === effectiveTeamId);
+            const otherOrgItems = get().departmentItems.filter((d) => d.orgId !== effectiveTeamId);
             const incoming: Department[] = dData.departments.map((d: any, idx: number) => ({
               id: String(d.id || `dept-${idx}`),
-              orgId: String(d.orgId || teamId),
+              orgId: String(d.orgId || effectiveTeamId),
               name: String(d.name || '').trim(),
               archived: Boolean(d.archived),
               sortOrder: typeof d.sortOrder === 'number' ? d.sortOrder : idx,
@@ -2616,23 +2773,29 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
               }
             }
             const mergedOrgItems = Array.from(mergedByKey.values());
-            const currentCategory = resolveDepartmentLabel(get().departmentLabelByOrg, teamId).plural;
+            const currentCategory = resolveDepartmentLabel(get().departmentLabelByOrg, effectiveTeamId).plural;
             set({
               departmentItems: [...otherOrgItems, ...mergedOrgItems],
-              departments: activeDepartmentNames(mergedOrgItems, teamId, currentCategory),
+              departments: activeDepartmentNames(mergedOrgItems, effectiveTeamId, currentCategory),
               unitsConfigured: mergedOrgItems.some((d) => !d.archived),
             });
           }
         }
         if (availRes && availRes.ok) {
           const aData = await availRes.json().catch(() => null);
+          if (isStaleSync()) return;
           const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
           if (Array.isArray(aData?.availability)) {
-            const grouped: Record<string, DayAvailability[]> = { ...get().employeeAvailabilityByKey };
+            const grouped: Record<string, DayAvailability[]> = filterAvailabilityByOrg(
+              get().employeeAvailabilityByKey,
+              effectiveTeamId
+            );
             for (const row of aData.availability) {
-              const key = getEmployeeAvailabilityKey(row.teamId || teamId, { userId: row.userId });
+              const rowTeamId = String(row.teamId || effectiveTeamId).trim();
+              if (rowTeamId !== effectiveTeamId) continue;
+              const key = getEmployeeAvailabilityKey(rowTeamId, { userId: row.userId });
               if (!key) continue;
-              const existing = grouped[key] || INITIAL_AVAILABILITY.map((d) => ({ ...d }));
+              const existing = grouped[key] || EMPTY_AVAILABILITY_TEMPLATE.map((d) => ({ ...d }));
               grouped[key] = existing.map((d) =>
                 d.dayIndex === row.dayIndex
                   ? {
@@ -2650,7 +2813,7 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
               );
             }
             const currentUid = useAuthStore.getState().user?.id;
-            const ownKey = currentUid ? getEmployeeAvailabilityKey(teamId, { userId: currentUid }) : undefined;
+            const ownKey = currentUid ? getEmployeeAvailabilityKey(effectiveTeamId, { userId: currentUid }) : undefined;
             set({
               employeeAvailabilityByKey: grouped,
               ...(ownKey && grouped[ownKey] ? { availability: grouped[ownKey] } : {}),
@@ -2660,11 +2823,12 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
         }
         if (timeEntriesRes && timeEntriesRes.ok) {
           const teData = await timeEntriesRes.json().catch(() => null);
+          if (isStaleSync()) return;
           if (Array.isArray(teData?.entries) && teData.entries.length > 0) {
             set({
               timeEntries: teData.entries.map((e: any) => ({
                 id: e.id,
-                teamId: e.teamId || teamId,
+                teamId: e.teamId || effectiveTeamId,
                 shiftId: e.shiftId || '',
                 userId: e.userId,
                 membershipId: e.membershipId,
@@ -2685,6 +2849,7 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
         }
         if (timeOffRes && timeOffRes.ok) {
           const toData = await timeOffRes.json().catch(() => null);
+          if (isStaleSync()) return;
           if (Array.isArray(toData?.requests)) {
             set({
               leaveRequests: toData.requests.map((r: any) => ({
@@ -2718,14 +2883,17 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
             });
           }
         }
-        await get().fetchRequestsBundle(accessToken, teamId);
+        await get().fetchRequestsBundle(accessToken, effectiveTeamId);
+        if (isStaleSync()) return;
         if (invitesRes && invitesRes.ok) {
           const invData = await invitesRes.json().catch(() => null);
+          if (isStaleSync()) return;
           if (Array.isArray(invData?.invites)) {
             const mappedInvites: PersonalInviteRecord[] = invData.invites.map((inv: any) => ({
               id: inv.id,
               token: '',
-              teamId,
+              serverIssuedToken: false,
+              teamId: effectiveTeamId,
               teamName: get().companyName,
               inviteCode: inv.inviteCode || get().inviteCode,
               email: inv.email || '',
@@ -2735,20 +2903,30 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
               assignedBranch: inv.assignedBranch || null,
               companyStaffId: inv.companyStaffId ?? null,
               role: inv.role === 'MANAGER' ? 'MANAGER' : 'STAFF',
-              deepLink: `rota://invite?code=${encodeURIComponent(inv.inviteCode || get().inviteCode)}&teamId=${encodeURIComponent(teamId)}&email=${encodeURIComponent(inv.email || '')}`,
+              deepLink: `rota://invite?code=${encodeURIComponent(inv.inviteCode || get().inviteCode)}&teamId=${encodeURIComponent(effectiveTeamId)}&email=${encodeURIComponent(inv.email || '')}`,
               expiresAt: inv.expiresAt || new Date(Date.now() + 7 * 86400000).toISOString(),
             }));
             const currentLocalTokens = new Map(
-              get().localPersonalInvites.filter((i) => i.teamId === teamId).map((i) => [i.id, i])
+              get().localPersonalInvites.filter((i) => i.teamId === effectiveTeamId).map((i) => [i.id, i])
             );
             set({
               localPersonalInvites: mappedInvites.map((mi) => ({
                 ...mi,
                 token: currentLocalTokens.get(mi.id)?.token || mi.token,
+                serverIssuedToken: currentLocalTokens.get(mi.id)?.serverIssuedToken === true,
                 deepLink: currentLocalTokens.get(mi.id)?.deepLink || mi.deepLink,
               })),
             });
           }
+        }
+        if (isStaleSync()) return;
+        if (failedRequiredResources.length > 0) {
+          set({
+            syncStatus: 'ERROR',
+            syncError: `Partial workspace sync: could not load ${failedRequiredResources.join(' and ')}. Pull down to retry.`,
+            hasSyncedOnce: true,
+          });
+          return;
         }
         set({ syncStatus: 'IDLE', syncError: null, hasSyncedOnce: true });
         return;
@@ -2757,8 +2935,12 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
       const overviewRes = await fetch(`${API_BASE_URL}/api/me/overview`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
+      if (isStaleSync()) return;
       if (!overviewRes.ok) {
+        const isSwitchingOrUnsynced =
+          !get().hasSyncedOnce || (effectiveTeamId !== '' && get().teamId !== effectiveTeamId);
         set({
+          ...(isSwitchingOrUnsynced ? buildClearedOrgSlice(effectiveTeamId, authCompanyName) : {}),
           syncStatus: 'ERROR',
           syncError: 'Unable to refresh schedule from server.',
           hasSyncedOnce: true,
@@ -2767,9 +2949,25 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
       }
       if (overviewRes.ok) {
         const data = await overviewRes.json();
+        if (isStaleSync()) return;
+        const latestAuthUser = useAuthStore.getState().user;
+        const latestActiveTeamId = (latestAuthUser?.teamId || '').trim();
+        const latestActiveRole = latestAuthUser
+          ? getActiveOrgRole(latestAuthUser, latestActiveTeamId)
+          : undefined;
+        const activeTeamId = latestAuthUser
+          ? (latestActiveTeamId && latestActiveRole ? latestActiveTeamId : '')
+          : effectiveTeamId;
+        if (activeTeamId) {
+          set((s) => ({
+            teamId: activeTeamId,
+            companyName: latestAuthUser?.teamName || s.companyName,
+          }));
+        }
         if (Array.isArray(data.shifts)) {
           const authUserId = useAuthStore.getState().user?.id;
-          const mapped: ShiftScheduleItem[] = data.shifts.map((s: any) => ({
+          const mapped: ShiftScheduleItem[] = activeTeamId
+            ? data.shifts.map((s: any) => ({
             id: s.id,
             teamId: s.teamId,
             teamName: s.teamName || 'Organization',
@@ -2804,23 +3002,55 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
                 : s.status === 'OPEN'
                   ? 0
                   : 1,
-          }));
+          }))
+            : [];
+          const localProofById = new Map(
+            get()
+              .localPersonalInvites.filter(
+                (inv) =>
+                  Boolean(inv.id) &&
+                  inv.serverIssuedToken === true &&
+                  /^[a-f0-9]{64}$/i.test(inv.token)
+              )
+              .map((inv) => [inv.id, inv])
+          );
           set({
+            ...(activeTeamId ? { teamId: activeTeamId } : {}),
             shifts: mapped,
-            incomingPersonalInvites: Array.isArray(data.pendingInvites) ? data.pendingInvites : [],
+            incomingPersonalInvites: Array.isArray(data.pendingInvites)
+              ? data.pendingInvites.map((inv: any) => {
+                  const localInvite = inv?.id ? localProofById.get(String(inv.id)) : undefined;
+                  const exactRecordMatches =
+                    localInvite &&
+                    localInvite.teamId === inv.teamId &&
+                    localInvite.email.trim().toLowerCase() ===
+                      String(inv.email || '').trim().toLowerCase();
+                  return {
+                    ...inv,
+                    ...(exactRecordMatches
+                      ? { token: localInvite.token, serverIssuedToken: true }
+                      : { serverIssuedToken: false }),
+                  };
+                })
+              : [],
           });
         }
         if (Array.isArray(data.memberships) && onMembershipsUpdated) {
           onMembershipsUpdated(data.memberships);
         }
-        const activeTeamId = teamId || useAuthStore.getState().user?.teamId;
         if (activeTeamId) {
           await get().fetchRequestsBundle(accessToken, activeTeamId);
+          if (isStaleSync()) return;
         }
       }
+      if (isStaleSync()) return;
       set({ syncStatus: 'IDLE', syncError: null, hasSyncedOnce: true });
     } catch {
+      if (isStaleSync()) return;
+      const isSwitchingOrUnsynced =
+        !get().hasSyncedOnce || (effectiveTeamId !== '' && get().teamId !== effectiveTeamId);
       set({
+        ...(isSwitchingOrUnsynced ? buildClearedOrgSlice(effectiveTeamId, authCompanyName) : {}),
         syncStatus: 'OFFLINE',
         syncError: 'No connection to server. Showing cached data.',
         hasSyncedOnce: true,
@@ -2963,7 +3193,9 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
       }
     }
 
+    let inviteId = `pinv-${Date.now()}`;
     let rawToken = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    let serverIssuedToken = false;
     let deepLink = `rota://invite?token=${rawToken}&code=${inviteCode}&teamId=${teamId}&email=${encodeURIComponent(email.trim())}`;
     let openUrl: string | undefined;
     let emailProvider: string | undefined;
@@ -2999,7 +3231,13 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
         if (!res.ok) {
           throw new Error(data.error || 'Could not send invitation.');
         }
-        if (data.rawToken) rawToken = data.rawToken;
+        if (data.inviteId) {
+          inviteId = String(data.inviteId);
+        }
+        if (data.rawToken) {
+          rawToken = data.rawToken;
+          serverIssuedToken = true;
+        }
         if (data.deepLink) deepLink = data.deepLink;
         if (data.openUrl) openUrl = data.openUrl;
         if (data.emailProvider) emailProvider = data.emailProvider;
@@ -3022,8 +3260,9 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     };
 
     const personalRecord: PersonalInviteRecord = {
-      id: `pinv-${Date.now()}`,
+      id: inviteId,
       token: rawToken,
+      serverIssuedToken,
       teamId,
       teamName: companyName,
       inviteCode,
@@ -3112,26 +3351,70 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     if (token) queryParts.push(`token=${encodeURIComponent(token)}`);
     if (code) queryParts.push(`code=${encodeURIComponent(code)}`);
 
+    const liveAccessToken = useAuthStore.getState().accessToken;
+    const isProductionAuthSession = Boolean(
+      liveAccessToken && !liveAccessToken.startsWith('demo_')
+    );
+
     if (queryParts.length > 0) {
       try {
         const res = await fetch(`${API_BASE_URL}/api/invites/resolve?${queryParts.join('&')}`);
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.valid) {
-          return data as ResolvedInvitePreview;
+          return { ...(data as ResolvedInvitePreview), inviteToken: token || undefined };
         }
-      } catch { }
+        if (res.status >= 400 && res.status < 500) {
+          return {
+            valid: false,
+            mode: token ? 'PERSONAL' : 'UNIVERSAL',
+            teamId: '',
+            teamName: '',
+            inviteCode: code || '',
+            role: 'STAFF',
+            error: data?.error || 'Invite link is invalid or has expired.',
+          };
+        }
+      } catch {
+        if (isProductionAuthSession) {
+          return {
+            valid: false,
+            mode: token ? 'PERSONAL' : 'UNIVERSAL',
+            teamId: '',
+            teamName: '',
+            inviteCode: code || '',
+            role: 'STAFF',
+            error: 'Could not verify invitation link right now. Please try again.',
+          };
+        }
+      }
     }
 
     const state = get();
     if (token) {
+      if (isProductionAuthSession) {
+        return {
+          valid: false,
+          mode: 'PERSONAL',
+          teamId: '',
+          teamName: '',
+          inviteCode: code || '',
+          role: 'STAFF',
+          error: 'Personal invitation requires online verification.',
+        };
+      }
       const localFound = state.localPersonalInvites.find((inv) => inv.token === token);
       if (localFound) {
         const preAssigned = state.shifts.filter(
           (s) => s.invitedEmail && s.invitedEmail.toLowerCase() === localFound.email.toLowerCase()
         );
+        const proofToken =
+          localFound.serverIssuedToken === true && /^[a-f0-9]{64}$/i.test(localFound.token)
+            ? localFound.token
+            : undefined;
         return {
           valid: true,
           mode: 'PERSONAL',
+          inviteToken: proofToken,
           teamId: localFound.teamId,
           teamName: localFound.teamName,
           inviteCode: localFound.inviteCode,
@@ -3146,12 +3429,45 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
           preAssignedShifts: preAssigned.slice(0, 5),
         };
       }
+      return {
+        valid: false,
+        mode: 'PERSONAL',
+        teamId: '',
+        teamName: '',
+        inviteCode: code || '',
+        role: 'STAFF',
+        error: 'Invite link is invalid or has expired.',
+      };
+    }
+
+    if (isProductionAuthSession) {
+      return {
+        valid: false,
+        mode: 'UNIVERSAL',
+        teamId: '',
+        teamName: '',
+        inviteCode: (code || '').toUpperCase().trim(),
+        role: 'STAFF',
+        error: 'Invitation code could not be verified.',
+      };
     }
 
     const normalizedCode = (code || state.inviteCode).toUpperCase().trim();
     const matchedSample = resolveSampleOrgByInviteCode(normalizedCode);
     const resolvedTeamId = matchedSample?.orgId || state.teamId;
     const resolvedTeamName = matchedSample?.name || state.companyName;
+
+    if (!resolvedTeamId) {
+      return {
+        valid: false,
+        mode: 'UNIVERSAL',
+        teamId: '',
+        teamName: '',
+        inviteCode: normalizedCode,
+        role: 'STAFF',
+        error: 'Invitation code not found.',
+      };
+    }
 
     return {
       valid: true,
@@ -3168,8 +3484,23 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     const trimmed = email.trim().toLowerCase();
     if (!trimmed || !trimmed.includes('@')) return [];
 
+    const liveAccessToken = useAuthStore.getState().accessToken;
+    const isProductionAuthSession = Boolean(
+      liveAccessToken && !liveAccessToken.startsWith('demo_')
+    );
+
+    if (!isProductionAuthSession) {
+      if (!liveAccessToken) return [];
+      return get().localPersonalInvites.filter((inv) => inv.email.toLowerCase() === trimmed);
+    }
+
     try {
-      const res = await fetch(`${API_BASE_URL}/api/invites/lookup?email=${encodeURIComponent(trimmed)}`);
+      const res = await fetch(
+        `${API_BASE_URL}/api/invites/lookup?email=${encodeURIComponent(trimmed)}`,
+        {
+          headers: { Authorization: `Bearer ${liveAccessToken}` },
+        }
+      );
       if (res.ok) {
         const data = await res.json();
         if (data.found && Array.isArray(data.invites)) {
@@ -3178,10 +3509,10 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
       }
     } catch { }
 
-    return get().localPersonalInvites.filter((inv) => inv.email.toLowerCase() === trimmed);
+    return [];
   },
 
-  approveMember: async (memberId, accessToken) => {
+  approveMember: async (memberId, accessToken, approvalDetails) => {
     assertWorkspaceWritable(get());
     const { teamMembers, seatsLimit, plan, teamId } = get();
     const activeCount = teamMembers.filter((m) => m.membershipStatus === 'ACTIVE').length;
@@ -3194,16 +3525,22 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     const member = teamMembers.find((m) => m.id === memberId);
 
     if (accessToken && !accessToken.startsWith('demo_') && teamId) {
-      try {
-        await fetch(`${API_BASE_URL}/api/teams/${teamId}/members/${memberId}/review`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({ decision: 'APPROVE', email: member?.email }),
-        });
-      } catch { }
+      const res = await fetch(`${API_BASE_URL}/api/teams/${teamId}/members/${memberId}/review`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          decision: 'APPROVE',
+          email: member?.email,
+          ...approvalDetails,
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Could not approve member.');
+      }
     }
     set((state) => {
       const seqNum = state.localEmployeeSeqByOrg[teamId] || (state.teamMembers.length + 1);
@@ -3271,28 +3608,65 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
 
   fetchRequestsBundle: async (accessToken, teamIdOverride) => {
     const authState = useAuthStore.getState();
+    const authUser = authState.user;
+    if (!authUser?.id) return;
     const token = accessToken || authState.accessToken || undefined;
-    const teamId = teamIdOverride || get().teamId || authState.user?.teamId;
-    if (!token || token.startsWith('demo_') || !teamId) return;
+    const authUserIdAtStart = authUser.id;
+    const authTeamIdAtStart = (authUser.teamId || '').trim();
+    const startSessionGen = getAuthSessionGeneration();
+    const startAccessToken = authState.accessToken || null;
+    const cleanOverrideId = typeof teamIdOverride === 'string' ? teamIdOverride.trim() : '';
+    const targetTeamId = cleanOverrideId || authTeamIdAtStart;
+    if (!token || token.startsWith('demo_') || !targetTeamId) return;
+    if (startAccessToken && accessToken && accessToken !== startAccessToken) return;
+    if (
+      !authTeamIdAtStart ||
+      !getActiveOrgRole(authUser, authTeamIdAtStart) ||
+      (cleanOverrideId && cleanOverrideId !== authTeamIdAtStart)
+    ) {
+      return;
+    }
+
+    const syncSeqAtStart = latestSyncRequestSeq;
+    const bundleSeq = ++latestRequestsBundleSeq;
+    const isStaleBundle = () => {
+      if (bundleSeq !== latestRequestsBundleSeq) return true;
+      if (syncSeqAtStart !== latestSyncRequestSeq) return true;
+      if (startSessionGen !== getAuthSessionGeneration()) return true;
+      const latestAuth = useAuthStore.getState();
+      if (!latestAuth.user || !latestAuth.accessToken) return true;
+      if (startAccessToken && latestAuth.accessToken !== startAccessToken) return true;
+      if (latestAuth.user.id !== authUserIdAtStart) return true;
+      const latestAuthTeamId = (latestAuth.user.teamId || '').trim();
+      if (!latestAuthTeamId || latestAuthTeamId !== targetTeamId) return true;
+      return !getActiveOrgRole(latestAuth.user, targetTeamId);
+    };
 
     const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
     const headers = { Authorization: `Bearer ${token}` };
 
     const [availRes, availReqRes, timeOffRes, absRes] = await Promise.all([
-      fetch(`${API_BASE_URL}/api/teams/${teamId}/availability`, { headers }).catch(() => null),
-      fetch(`${API_BASE_URL}/api/teams/${teamId}/availability-requests`, { headers }).catch(() => null),
-      fetch(`${API_BASE_URL}/api/teams/${teamId}/time-off`, { headers }).catch(() => null),
-      fetch(`${API_BASE_URL}/api/teams/${teamId}/absences`, { headers }).catch(() => null),
+      fetch(`${API_BASE_URL}/api/teams/${targetTeamId}/availability`, { headers }).catch(() => null),
+      fetch(`${API_BASE_URL}/api/teams/${targetTeamId}/availability-requests`, { headers }).catch(() => null),
+      fetch(`${API_BASE_URL}/api/teams/${targetTeamId}/time-off`, { headers }).catch(() => null),
+      fetch(`${API_BASE_URL}/api/teams/${targetTeamId}/absences`, { headers }).catch(() => null),
     ]);
+    if (isStaleBundle()) return;
 
     if (availRes && availRes.ok) {
       const aData = await availRes.json().catch(() => null);
+      if (isStaleBundle()) return;
       if (Array.isArray(aData?.availability)) {
-        const grouped: Record<string, DayAvailability[]> = { ...get().employeeAvailabilityByKey };
+        const grouped: Record<string, DayAvailability[]> = filterAvailabilityByOrg(
+          get().employeeAvailabilityByKey,
+          targetTeamId
+        );
         for (const row of aData.availability) {
-          const key = getEmployeeAvailabilityKey(row.teamId || teamId, { userId: row.userId });
+          const rowTeamId = String(row.teamId || targetTeamId).trim();
+          if (rowTeamId !== targetTeamId) continue;
+          const key = getEmployeeAvailabilityKey(rowTeamId, { userId: row.userId });
           if (!key) continue;
-          const existing = grouped[key] || INITIAL_AVAILABILITY.map((d) => ({ ...d }));
+          const existing = grouped[key] || EMPTY_AVAILABILITY_TEMPLATE.map((d) => ({ ...d }));
           grouped[key] = existing.map((d) =>
             d.dayIndex === row.dayIndex
               ? {
@@ -3309,8 +3683,8 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
               : d
           );
         }
-        const uid = authState.user?.id;
-        const ownKey = uid ? getEmployeeAvailabilityKey(teamId, { userId: uid }) : undefined;
+        const uid = useAuthStore.getState().user?.id;
+        const ownKey = uid ? getEmployeeAvailabilityKey(targetTeamId, { userId: uid }) : undefined;
         set({
           employeeAvailabilityByKey: grouped,
           ...(ownKey && grouped[ownKey] ? { availability: grouped[ownKey] } : {}),
@@ -3321,6 +3695,7 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
 
     if (availReqRes && availReqRes.ok) {
       const arData = await availReqRes.json().catch(() => null);
+      if (isStaleBundle()) return;
       if (Array.isArray(arData?.requests)) {
         set({ availabilityRequests: arData.requests });
       }
@@ -3328,6 +3703,7 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
 
     if (timeOffRes && timeOffRes.ok) {
       const toData = await timeOffRes.json().catch(() => null);
+      if (isStaleBundle()) return;
       if (Array.isArray(toData?.requests)) {
         set({ leaveRequests: toData.requests });
       }
@@ -3335,6 +3711,7 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
 
     if (absRes && absRes.ok) {
       const abData = await absRes.json().catch(() => null);
+      if (isStaleBundle()) return;
       if (Array.isArray(abData?.reports)) {
         set({ absenceReports: abData.reports });
       }
@@ -3956,54 +4333,66 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
     });
   },
 
-  joinCompanyByInvite: async (inviteCode, userName = 'Team Member', userEmail, accessToken) => {
+  joinCompanyByInvite: async (
+    inviteCode,
+    userName = 'Team Member',
+    userEmail,
+    accessToken,
+    inviteToken
+  ) => {
     const trimmed = inviteCode.trim();
     const codeMatch = trimmed.match(/[?&]code=([^&\s]+)/i);
     const code = (codeMatch?.[1] ? decodeURIComponent(codeMatch[1]) : trimmed).toUpperCase().trim();
+    const proofToken = inviteToken?.trim() || undefined;
+    const effectiveToken = accessToken || useAuthStore.getState().accessToken || undefined;
+    const isDemoSession = !effectiveToken || effectiveToken.startsWith('demo_');
 
-    let targetCompany = 'Connected Workplace';
-    let targetTeamId = '';
-    let membershipStatus: 'PENDING' | 'ACTIVE' = 'PENDING';
-    let joinedRole: 'MANAGER' | 'STAFF' = 'STAFF';
-
-    const matchedSample = resolveSampleOrgByInviteCode(code);
-    if (matchedSample) {
-      targetCompany = matchedSample.name;
-      targetTeamId = matchedSample.orgId;
-      membershipStatus = 'ACTIVE';
+    if (isDemoSession) {
+      const matchedSample = resolveSampleOrgByInviteCode(code);
+      if (!matchedSample) {
+        throw new Error('Invitation code not found.');
+      }
+      // Demo universal codes only model a PENDING join request and never auto-activate or switch orgs.
+      return {
+        success: true,
+        companyName: matchedSample.name,
+        teamId: matchedSample.orgId,
+        membershipStatus: 'PENDING' as const,
+        role: 'STAFF' as const,
+      };
     }
 
+    let res: Response;
     try {
-      const res = await fetch(`${API_BASE_URL}/api/teams/join`, {
+      res = await fetch(`${API_BASE_URL}/api/teams/join`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(accessToken && !accessToken.startsWith('demo_')
-            ? { Authorization: `Bearer ${accessToken}` }
-            : {}),
+          Authorization: `Bearer ${effectiveToken}`,
         },
-        body: JSON.stringify({ inviteCode: code, name: userName, email: userEmail }),
+        body: JSON.stringify({
+          inviteCode: code,
+          name: userName,
+          email: userEmail,
+          ...(proofToken ? { inviteToken: proofToken } : {}),
+        }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        targetCompany = data.team.name;
-        targetTeamId = data.team.id;
-        membershipStatus = data.team.membershipStatus || membershipStatus;
-        joinedRole = data.team.role === 'MANAGER' ? 'MANAGER' : 'STAFF';
-      }
-    } catch { }
-
-    set((state) => ({
-      companyName: targetCompany,
-      teamId: targetTeamId,
-      inviteCode: code,
-      shifts: state.shifts,
-    }));
-
-    if (accessToken && !accessToken.startsWith('demo_')) {
-      await get().syncFromServer(accessToken, 'STAFF', targetTeamId, userName);
+    } catch {
+      throw new Error('Unable to reach server to submit your invitation request.');
     }
 
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.team?.id) {
+      throw new Error(data?.error || 'Could not join organization with that invite code.');
+    }
+
+    const targetCompany = String(data.team.name || 'Connected Workplace');
+    const targetTeamId = String(data.team.id);
+    const membershipStatus: 'PENDING' | 'ACTIVE' =
+      proofToken && data.team.membershipStatus === 'ACTIVE' ? 'ACTIVE' : 'PENDING';
+    const joinedRole: 'MANAGER' | 'STAFF' = data.team.role === 'MANAGER' ? 'MANAGER' : 'STAFF';
+
+    // Never silently switch the user's active organisation or preload org schedules here.
     return {
       success: true,
       companyName: targetCompany,
@@ -4403,22 +4792,26 @@ export const useScheduleStore = create<ScheduleState>((set, get) => ({
   },
 
   clearSchedule: () => set({ shifts: [] }),
-  resetToDemoSchedule: () =>
+  resetToDemoSchedule: () => {
+    latestSyncRequestSeq += 1;
+    latestRequestsBundleSeq += 1;
     set({
-      companyName: '',
-      teamId: '',
-      inviteCode: '',
-      departments: INITIAL_DEPARTMENTS,
-      shifts: [],
-      teamMembers: [],
-      swapOffers: [],
-      disputes: [],
-      activityFeed: [],
-      timeEntries: [],
-      leaveRequests: [],
-      availabilityRequests: [],
-      absenceReports: [],
-      availabilityHistory: [],
-      employeeAvailabilityByKey: {},
-    }),
+      ...buildClearedOrgSlice('', ''),
+      orgTenantCache: {},
+      departmentLabelByOrg: {},
+      industryByOrg: {},
+      countryByOrg: {},
+      localEmployeeSeqByOrg: {},
+      readActivityIds: [],
+    });
+  },
 }));
+
+registerOrgLifecycleHandlers({
+  onOrganizationSwitch: (nextTeamId, nextTeamName) => {
+    useScheduleStore.getState().invalidateForOrganization(nextTeamId, nextTeamName);
+  },
+  onLogout: () => {
+    useScheduleStore.getState().resetToDemoSchedule();
+  },
+});

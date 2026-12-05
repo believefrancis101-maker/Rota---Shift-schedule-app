@@ -70,7 +70,7 @@ export default function MyRequestsScreen() {
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
   const [cancelReason, setCancelReason] = useState('');
 
-  const activeTeamId = teamId || user?.teamId || '';
+  const activeTeamId = (user?.teamId || '').trim();
 
   const refreshData = useCallback(async () => {
     if (!accessToken || accessToken.startsWith('demo_') || !activeTeamId) return;

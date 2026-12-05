@@ -62,7 +62,7 @@ export default function HomeScreen() {
   const router = useRouter();
   const layout = useResponsiveLayout();
   const homeScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
-  const { user, accessToken, upsertMembership, setMemberships } = useAuthStore();
+  const { user, accessToken, upsertMembership, setMemberships, switchOrganization } = useAuthStore();
   const {
     teamId,
     companyName,
@@ -131,7 +131,16 @@ export default function HomeScreen() {
   } = useVerificationResend();
   const pendingPostVerifyActionRef = useRef<(() => void) | null>(null);
   const [discoveredInvites, setDiscoveredInvites] = useState<
-    { id: string; teamId: string; teamName: string; inviteCode: string; role: 'MANAGER' | 'STAFF'; skillArea?: string }[]
+    {
+      id: string;
+      teamId: string;
+      teamName: string;
+      inviteCode: string;
+      role: 'MANAGER' | 'STAFF';
+      skillArea?: string;
+      token?: string;
+      serverIssuedToken?: boolean;
+    }[]
   >([]);
 
   // Clear stale verification gate subtitle once user email is verified
@@ -162,21 +171,30 @@ export default function HomeScreen() {
     return () => clearInterval(timer);
   }, []);
 
+  const activeOrgId = (user?.teamId || '').trim();
+  const activeOrgRole = getActiveOrgRole(user, activeOrgId);
+
   const refreshWorkspace = useCallback(
     async (showSpinner = false) => {
       if (!user || !accessToken || accessToken.startsWith('demo_')) return;
       if (showSpinner) setRefreshing(true);
       try {
-        await syncFromServer(accessToken, user.role, user.teamId, user.name, (mems) => {
-          if (Array.isArray(mems) && mems.length > 0) {
-            setMemberships(mems);
+        await syncFromServer(
+          accessToken,
+          activeOrgRole || 'STAFF',
+          activeOrgId,
+          user.name,
+          (mems) => {
+            if (Array.isArray(mems) && mems.length > 0) {
+              setMemberships(mems);
+            }
           }
-        });
+        );
       } finally {
         if (showSpinner) setRefreshing(false);
       }
     },
-    [user?.id, accessToken, user?.role, user?.teamId, user?.name, syncFromServer, setMemberships]
+    [user?.id, accessToken, activeOrgRole, activeOrgId, user?.name, syncFromServer, setMemberships]
   );
 
   // Hydrate live shifts, memberships & invites on focus and restore scroll position
@@ -196,21 +214,29 @@ export default function HomeScreen() {
 
   const currentUserName = user?.name || 'User';
   const firstName = currentUserName.split(' ')[0] || 'User';
-  const activeOrgId = teamId || user?.teamId;
-  const currentUserRole = getActiveOrgRole(user, activeOrgId) || 'STAFF';
+  const currentUserRole = activeOrgRole || 'STAFF';
+  const isOwner = Boolean(activeOrgId && activeOrgRole === 'OWNER');
   const isCompany = isActiveOrgManager(user, activeOrgId);
   const trialInfo = getTrialStatusInfo(subscriptionStatus, trialEndsAt);
 
   const requireWritableWorkspace = (onAllowed: () => void) => {
     if (trialInfo.isReadOnly) {
-      Alert.alert(
-        'Workspace is Read-Only',
-        COPY.trial.readOnlyAlertBody,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'View Plans', onPress: () => router.push('/billing') },
-        ]
-      );
+      if (isOwner) {
+        Alert.alert(
+          'Workspace is Read-Only',
+          COPY.trial.readOnlyAlertBody,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'View Plans', onPress: () => router.push('/billing') },
+          ]
+        );
+      } else {
+        Alert.alert(
+          'Workspace is Read-Only',
+          'This workspace is currently read-only. Please contact your organisation Owner regarding billing or subscription renewal.',
+          [{ text: 'OK' }]
+        );
+      }
       return;
     }
     onAllowed();
@@ -349,41 +375,80 @@ export default function HomeScreen() {
               {combinedFoundInvites.length > 0 && (
                 <View style={{ marginBottom: 16, gap: 10 }}>
                   <Text style={styles.staffSectionLabel}>Invitation Found for Your Email!</Text>
-                  {combinedFoundInvites.map((inv) => (
-                    <View key={inv.id} style={styles.foundInviteCard}>
-                      <View style={{ flex: 1, marginRight: 10 }}>
-                        <Text style={styles.foundInviteOrg}>{inv.teamName}</Text>
-                        <Text style={styles.foundInviteMeta}>
-                          Role: {inv.role}
-                          {inv.skillArea ? ` • ${inv.skillArea}` : ''}
-                        </Text>
+                  {combinedFoundInvites.map((inv) => {
+                    const hasInviteProof =
+                      inv.serverIssuedToken === true &&
+                      typeof inv.token === 'string' &&
+                      /^[a-f0-9]{64}$/i.test(inv.token);
+                    return (
+                      <View key={inv.id} style={styles.foundInviteCard}>
+                        <View style={{ flex: 1, marginRight: 10 }}>
+                          <Text style={styles.foundInviteOrg}>{inv.teamName}</Text>
+                          <Text style={styles.foundInviteMeta}>
+                            Role: {inv.role}
+                            {inv.skillArea ? ` • ${inv.skillArea}` : ''}
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          style={styles.acceptFoundInviteBtn}
+                          onPress={async () => {
+                            try {
+                              const hadActiveOrg = Boolean((user?.teamId || '').trim());
+                              const joined = await joinCompanyByInvite(
+                                inv.inviteCode,
+                                currentUserName,
+                                user?.email,
+                                accessToken || undefined,
+                                hasInviteProof ? inv.token : undefined
+                              );
+                              const connected =
+                                hasInviteProof && joined.membershipStatus === 'ACTIVE';
+                              await upsertMembership({
+                                teamId: joined.teamId,
+                                teamName: joined.companyName,
+                                role: joined.role,
+                                membershipStatus: connected ? 'ACTIVE' : 'PENDING',
+                                joinedAt: new Date().toISOString(),
+                              });
+                              if (accessToken && !accessToken.startsWith('demo_')) {
+                                await syncFromServer(
+                                  accessToken,
+                                  'STAFF',
+                                  '',
+                                  currentUserName,
+                                  setMemberships
+                                );
+                                if (connected && !hadActiveOrg && joined.teamId) {
+                                  const switched = await switchOrganization(joined.teamId);
+                                  const nextToken = useAuthStore.getState().accessToken;
+                                  if (nextToken && !nextToken.startsWith('demo_') && switched.teamId === joined.teamId) {
+                                    await syncFromServer(
+                                      nextToken,
+                                      switched.role,
+                                      switched.teamId,
+                                      currentUserName
+                                    );
+                                  }
+                                }
+                              }
+                              Alert.alert(
+                                connected ? 'Connected!' : 'Join Request Submitted',
+                                connected
+                                  ? `Welcome to ${joined.companyName}. Your shifts are now synced.`
+                                  : `Your request to ${joined.companyName} is pending admin approval.`
+                              );
+                            } catch (err: any) {
+                              Alert.alert('Invitation Error', err?.message || 'Could not process invitation.');
+                            }
+                          }}
+                        >
+                          <Text style={styles.acceptFoundInviteText}>
+                            {hasInviteProof ? 'Accept' : 'Request to Join'}
+                          </Text>
+                        </TouchableOpacity>
                       </View>
-                      <TouchableOpacity
-                        style={styles.acceptFoundInviteBtn}
-                        onPress={async () => {
-                          const joined = await joinCompanyByInvite(
-                            inv.inviteCode,
-                            currentUserName,
-                            user?.email,
-                            accessToken || undefined
-                          );
-                          await upsertMembership({
-                            teamId: joined.teamId,
-                            teamName: joined.companyName,
-                            role: inv.role,
-                            membershipStatus: joined.membershipStatus,
-                            joinedAt: new Date().toISOString(),
-                          });
-                          Alert.alert(
-                            'Connected!',
-                            `Welcome to ${joined.companyName}. Your shifts are now synced.`
-                          );
-                        }}
-                      >
-                        <Text style={styles.acceptFoundInviteText}>Accept</Text>
-                      </TouchableOpacity>
-                    </View>
-                  ))}
+                    );
+                  })}
                 </View>
               )}
 
@@ -576,7 +641,9 @@ export default function HomeScreen() {
               </TouchableOpacity>
             </ScrollView>
 
-            {user?.membershipStatus === 'PENDING' && (
+            {(selectedStaffTeamId === 'ALL'
+              ? userMemberships.find((m) => m.teamId === (user?.teamId || ''))?.membershipStatus === 'PENDING'
+              : userMemberships.find((m) => m.teamId === selectedStaffTeamId)?.membershipStatus === 'PENDING') && (
               <View style={styles.pendingMembershipBanner}>
                 <Ionicons name="hourglass-outline" size={18} color="#2563EB" />
                 <Text style={styles.pendingMembershipText}>
@@ -1058,7 +1125,7 @@ export default function HomeScreen() {
     (inv) => !joinedEmails.has(inv.email.toLowerCase())
   );
 
-  const currentOrgId = teamId || user?.teamId || 'org-local';
+  const currentOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
   const orgBranches = activeDepartmentNames(departmentItems, currentOrgId, 'Branches');
   const orgDepartments = activeDepartmentNames(departmentItems, currentOrgId, 'Departments');
   const orgLocations = activeDepartmentNames(departmentItems, currentOrgId, 'Locations');
@@ -1258,16 +1325,22 @@ export default function HomeScreen() {
               </View>
               <View style={{ flex: 1, marginLeft: 10 }}>
                 <Text style={styles.expiredTitle}>{COPY.trial.expiredTitle}</Text>
-                <Text style={styles.expiredSub}>{COPY.trial.expiredSub}</Text>
+                <Text style={styles.expiredSub}>
+                  {isOwner
+                    ? COPY.trial.expiredSub
+                    : 'Please contact your organisation Owner regarding billing and plan renewal.'}
+                </Text>
               </View>
-              <TouchableOpacity
-                style={styles.expiredBtn}
-                onPress={() => router.push('/billing')}
-                accessibilityRole="button"
-                accessibilityLabel={COPY.adminHome.upgradeA11y}
-              >
-                <Text style={styles.expiredBtnText}>{COPY.trial.upgrade}</Text>
-              </TouchableOpacity>
+              {isOwner ? (
+                <TouchableOpacity
+                  style={styles.expiredBtn}
+                  onPress={() => router.push('/billing')}
+                  accessibilityRole="button"
+                  accessibilityLabel={COPY.adminHome.upgradeA11y}
+                >
+                  <Text style={styles.expiredBtnText}>{COPY.trial.upgrade}</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
           ) : trialInfo.isTrialing ? (
             <View style={styles.trialBanner}>
@@ -1276,17 +1349,20 @@ export default function HomeScreen() {
               </View>
               <Text style={styles.trialBannerText}>
                 {COPY.trial.daysLeft(trialInfo.daysRemaining)}
+                {!isOwner ? ' · Contact organisation Owner for billing' : ''}
               </Text>
-              <TouchableOpacity
-                style={styles.trialUpgradeLink}
-                onPress={() => router.push('/billing')}
-                accessibilityRole="button"
-                accessibilityLabel={COPY.adminHome.upgradeA11y}
-                hitSlop={6}
-              >
-                <Text style={styles.trialUpgradeText}>{COPY.trial.upgrade}</Text>
-                <Ionicons name="arrow-forward" size={14} color="#FFFFFF" />
-              </TouchableOpacity>
+              {isOwner ? (
+                <TouchableOpacity
+                  style={styles.trialUpgradeLink}
+                  onPress={() => router.push('/billing')}
+                  accessibilityRole="button"
+                  accessibilityLabel={COPY.adminHome.upgradeA11y}
+                  hitSlop={6}
+                >
+                  <Text style={styles.trialUpgradeText}>{COPY.trial.upgrade}</Text>
+                  <Ionicons name="arrow-forward" size={14} color="#FFFFFF" />
+                </TouchableOpacity>
+              ) : null}
             </View>
           ) : null}
 

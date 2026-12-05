@@ -2,7 +2,7 @@ import React, { useEffect } from 'react';
 import { Stack } from 'expo-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { SafeAreaProvider, initialWindowMetrics } from 'react-native-safe-area-context';
-import { useAuthStore } from '../store/auth';
+import { registerQueryLifecycleHandlers, useAuthStore } from '../store/auth';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -15,7 +15,14 @@ const queryClient = new QueryClient({
 
 export default function RootLayout() {
   useEffect(() => {
+    const unregister = registerQueryLifecycleHandlers({
+      onSessionOrOrgChange: () => {
+        void queryClient.cancelQueries();
+        queryClient.clear();
+      },
+    });
     void useAuthStore.getState().loadFromSecureStore();
+    return unregister;
   }, []);
 
   return (

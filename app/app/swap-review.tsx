@@ -10,7 +10,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useAuthStore } from '../store/auth';
+import { getActiveOrgRole, useAuthStore } from '../store/auth';
 import {
   useScheduleStore,
   ShiftScheduleItem,
@@ -42,6 +42,8 @@ export default function PendingReviewScreen() {
   const [activeTab, setActiveTab] = useState<ReviewTab>('SWAPS');
   const [selectedReplacementStaffId, setSelectedReplacementStaffId] = useState<Record<string, string>>({});
 
+  const activeOrgId = (user?.teamId || '').trim();
+  const isOwner = Boolean(activeOrgId && getActiveOrgRole(user, activeOrgId) === 'OWNER');
   const currentUserName = user?.name || 'Manager';
   const pendingSwaps = shifts.filter(
     (s) => s.status === 'SWAP_REQUESTED' && s.swapRoutedTo !== 'PEER'
@@ -92,10 +94,19 @@ export default function PendingReviewScreen() {
       await approveMember(memberId, accessToken || undefined);
       Alert.alert('Team Member Approved', `${name} is now an active member of your Team.`);
     } catch (err: any) {
-      Alert.alert('Action Blocked', err.message, [
-        { text: 'OK' },
-        { text: 'View Plans', onPress: () => router.push('/billing') },
-      ]);
+      const msg = isOwner
+        ? err.message
+        : `${err.message} Please contact your organisation Owner regarding billing or seat limits.`;
+      Alert.alert(
+        'Action Blocked',
+        msg,
+        isOwner
+          ? [
+              { text: 'OK' },
+              { text: 'View Plans', onPress: () => router.push('/billing') },
+            ]
+          : [{ text: 'OK' }]
+      );
     }
   };
 
@@ -205,7 +216,7 @@ export default function PendingReviewScreen() {
                       const idBadge = formatEmployeeIdBadge(member);
                       const avail = getMemberAvailabilityStatus(
                         {
-                          teamId: teamId || user?.teamId,
+                          teamId: activeOrgId,
                           userId: member.userId || member.id,
                           invitedEmail: member.email,
                           staffName: member.name,

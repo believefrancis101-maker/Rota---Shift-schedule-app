@@ -15,7 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useAuthStore } from '../../store/auth';
+import { getActiveOrgRole, isActiveOrgManager, useAuthStore } from '../../store/auth';
 import {
   useScheduleStore,
   resolveDepartmentLabel,
@@ -66,19 +66,28 @@ export default function TeamScreen() {
   const [staffIdDraft, setStaffIdDraft] = useState('');
   const [savingStaffId, setSavingStaffId] = useState(false);
 
+  const activeOrgId = (user?.teamId || '').trim();
+  const activeOrgRole = getActiveOrgRole(user, activeOrgId);
+
   const refreshTeam = useCallback(
     async (showSpinner = false) => {
       if (!user || !accessToken || accessToken.startsWith('demo_')) return;
       if (showSpinner) setRefreshing(true);
       try {
-        await syncFromServer(accessToken, user.role, user.teamId, user.name, (mems) => {
-          if (Array.isArray(mems) && mems.length > 0) setMemberships(mems);
-        });
+        await syncFromServer(
+          accessToken,
+          activeOrgRole || 'STAFF',
+          activeOrgId,
+          user.name,
+          (mems) => {
+            if (Array.isArray(mems) && mems.length > 0) setMemberships(mems);
+          }
+        );
       } finally {
         if (showSpinner) setRefreshing(false);
       }
     },
-    [user?.id, accessToken, user?.role, user?.teamId, user?.name, syncFromServer, setMemberships]
+    [user?.id, accessToken, activeOrgRole, activeOrgId, user?.name, syncFromServer, setMemberships]
   );
 
   useFocusEffect(
@@ -91,7 +100,7 @@ export default function TeamScreen() {
     }, [refreshTeam])
   );
 
-  const isCompany = user?.role === 'OWNER' || user?.role === 'MANAGER';
+  const isCompany = isActiveOrgManager(user, activeOrgId);
   const q = searchQuery.trim().toLowerCase();
   const matchesUnit = (text?: string) =>
     selectedDepartment === 'ALL' || (text || '').toLowerCase().includes(selectedDepartment.toLowerCase());
@@ -210,7 +219,7 @@ export default function TeamScreen() {
             selectedDepartment={selectedDepartment}
             onSelect={setSelectedDepartment}
             horizontalPadding={layout.horizontalPadding}
-            departmentLabelPlural={resolveDepartmentLabel(departmentLabelByOrg, teamId).plural}
+            departmentLabelPlural={resolveDepartmentLabel(departmentLabelByOrg, activeOrgId || (!user ? teamId : '')).plural}
           />
 
           <SearchBarField

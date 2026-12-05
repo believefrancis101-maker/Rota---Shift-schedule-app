@@ -17,7 +17,7 @@ import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { COPY } from '../constants/copy';
 import { useAppTheme } from '../constants/theme';
-import { useAuthStore } from '../store/auth';
+import { getActiveOrgRole, useAuthStore } from '../store/auth';
 import { useScheduleStore } from '../store/schedule';
 import { useVerificationResend } from '../hooks/useVerificationResend';
 import { EmailVerificationModal } from '../components/EmailVerificationModal';
@@ -54,7 +54,10 @@ export default function ProfileScreen() {
   } = useVerificationResend();
   const { companyName } = useScheduleStore();
 
-  const isCompany = user?.role === 'OWNER' || user?.role === 'MANAGER';
+  const activeOrgId = (user?.teamId || '').trim();
+  const activeOrgRole = getActiveOrgRole(user, activeOrgId);
+  const isOwner = Boolean(activeOrgId && activeOrgRole === 'OWNER');
+  const isCompany = activeOrgRole === 'OWNER' || activeOrgRole === 'MANAGER';
   const isVerified = user?.emailVerified !== false;
 
   const [editModalVisible, setEditModalVisible] = useState(false);
@@ -111,9 +114,9 @@ export default function ProfileScreen() {
   const displayName = user?.name || COPY.profile.fieldLabels.notSet;
   const initials = (user?.name?.trim().slice(0, 2) || 'RO').toUpperCase();
   const roleLabel =
-    user?.role === 'OWNER'
+    activeOrgRole === 'OWNER'
       ? COPY.brand.orgAdminRole
-      : user?.role === 'MANAGER'
+      : activeOrgRole === 'MANAGER'
         ? COPY.brand.managerRole
         : COPY.brand.teamMemberRole;
 
@@ -661,7 +664,7 @@ export default function ProfileScreen() {
                 <Ionicons name="chevron-forward" size={18} color={theme.textMuted} />
               </TouchableOpacity>
 
-              {isCompany && (
+              {isOwner && (
                 <TouchableOpacity
                   style={[styles.menuRow, { borderBottomColor: theme.divider }]}
                   onPress={() => router.push('/billing')}

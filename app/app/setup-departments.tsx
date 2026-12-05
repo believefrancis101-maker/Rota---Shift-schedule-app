@@ -18,7 +18,7 @@ import { COPY } from '../constants/copy';
 import {
   DEPARTMENT_LABEL_PRESETS,
 } from '../constants/plans';
-import { useAuthStore } from '../store/auth';
+import { isActiveOrgManager, useAuthStore } from '../store/auth';
 import { resolveDepartmentLabel, useScheduleStore } from '../store/schedule';
 import { findIndustryPreset, inferIndustryFromOrgName, useIndustryPresets } from '../utils/industryPresets';
 import {
@@ -48,7 +48,10 @@ export default function SetupDepartmentsScreen() {
   } = useScheduleStore();
   const industryPresets = useIndustryPresets();
 
-  const currentOrgId = teamId || user?.teamId || 'org-local';
+  const activeOrgId = (user?.teamId || '').trim();
+  const isAuthenticatedUser = Boolean(user && accessToken && !accessToken.startsWith('demo_'));
+  const hasManagerAccess = !isAuthenticatedUser || isActiveOrgManager(user, activeOrgId);
+  const currentOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
   const activeLabel = resolveDepartmentLabel(departmentLabelByOrg, currentOrgId);
   const activeCategory = activeLabel.plural;
   const orgCountry = countryByOrg[currentOrgId];
@@ -293,6 +296,36 @@ export default function SetupDepartmentsScreen() {
   };
 
   const horizontalPad = layout.width <= 340 ? 14 : layout.horizontalPadding;
+
+  if (!hasManagerAccess) {
+    return (
+      <SafeAreaView
+        style={[styles.safeArea, { backgroundColor: theme.bg }]}
+        edges={['top', 'bottom', 'left', 'right']}
+      >
+        <View style={{ flex: 1, justifyContent: 'center', padding: 24, gap: 12 }}>
+          <Text style={{ fontSize: 18, fontWeight: '800', color: theme.textPrimary }}>
+            Manager or Owner Access Required
+          </Text>
+          <Text style={{ fontSize: 14, color: theme.textSecondary, lineHeight: 20 }}>
+            Only an active Owner or Manager of the selected organisation can configure departments or roles.
+          </Text>
+          <TouchableOpacity
+            style={{
+              alignSelf: 'flex-start',
+              backgroundColor: theme.brandBlue,
+              paddingHorizontal: 16,
+              paddingVertical: 10,
+              borderRadius: 10,
+            }}
+            onPress={() => router.back()}
+          >
+            <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Go Back</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView

@@ -56,7 +56,7 @@ export default function RequestTimeOffScreen() {
   );
 
   // Live preview of conflicting published shifts assigned to the employee
-  const activeTeamId = teamId || user?.teamId;
+  const activeTeamId = (user?.teamId || '').trim();
   const conflictingShiftsPreview = useMemo(() => {
     const cleanStart = startDate.trim();
     const cleanEnd = endDate.trim();

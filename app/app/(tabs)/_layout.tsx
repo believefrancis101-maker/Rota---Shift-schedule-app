@@ -39,8 +39,7 @@ export default function TabsLayout() {
   const { user } = useAuthStore();
   const insets = useSafeAreaInsets();
   const layout = useResponsiveLayout();
-  const teamId = useScheduleStore((s) => s.teamId);
-  const isCompany = isActiveOrgManager(user, teamId || user?.teamId);
+  const isCompany = isActiveOrgManager(user, (user?.teamId || '').trim());
 
   const teamMembers = useScheduleStore((s) => s.teamMembers);
   const availabilityRequests = useScheduleStore((s) => s.availabilityRequests);

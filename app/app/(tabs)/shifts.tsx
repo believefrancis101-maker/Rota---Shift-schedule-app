@@ -11,7 +11,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { isActiveOrgManager, useAuthStore } from '../../store/auth';
+import { getActiveOrgRole, isActiveOrgManager, useAuthStore } from '../../store/auth';
 import { useScheduleStore, ShiftScheduleItem, activeDepartmentNames } from '../../store/schedule';
 import { ResponsiveContainer } from '../../components/ResponsiveLayout';
 import {
@@ -68,7 +68,9 @@ export default function ScheduleScreen() {
   const [createSheetVisible, setCreateSheetVisible] = useState(false);
   const [activeShift, setActiveShift] = useState<ShiftScheduleItem | null>(null);
 
-  const isCompany = isActiveOrgManager(user, teamId || user?.teamId);
+  const activeOrgId = (user?.teamId || '').trim();
+  const activeOrgRole = getActiveOrgRole(user, activeOrgId);
+  const isCompany = isActiveOrgManager(user, activeOrgId);
   const isConnectedToCompany =
     isCompany || Boolean(user?.teamId || (user?.memberships && user.memberships.length > 0));
 
@@ -77,14 +79,20 @@ export default function ScheduleScreen() {
       if (!user || !accessToken || accessToken.startsWith('demo_')) return;
       if (showSpinner) setRefreshing(true);
       try {
-        await syncFromServer(accessToken, user.role, user.teamId, user.name, (mems) => {
-          if (Array.isArray(mems) && mems.length > 0) setMemberships(mems);
-        });
+        await syncFromServer(
+          accessToken,
+          activeOrgRole || 'STAFF',
+          activeOrgId,
+          user.name,
+          (mems) => {
+            if (Array.isArray(mems) && mems.length > 0) setMemberships(mems);
+          }
+        );
       } finally {
         if (showSpinner) setRefreshing(false);
       }
     },
-    [user?.id, accessToken, user?.role, user?.teamId, user?.name, syncFromServer, setMemberships]
+    [user?.id, accessToken, activeOrgRole, activeOrgId, user?.name, syncFromServer, setMemberships]
   );
 
   useFocusEffect(
@@ -129,11 +137,14 @@ export default function ScheduleScreen() {
   const selectedDayDate = weekDays[selectedDayIndex]?.date || new Date();
   const q = searchQuery.trim().toLowerCase();
 
-  const currentOrgId = teamId || user?.teamId || 'org-local';
+  const currentOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
   const orgBranches = activeDepartmentNames(departmentItems, currentOrgId, 'Branches');
   const orgDepts = activeDepartmentNames(departmentItems, currentOrgId, 'Departments');
 
-  const orgShifts = teamId ? shifts.filter((s) => !s.teamId || s.teamId === teamId) : shifts;
+  const effectiveFilterOrgId = activeOrgId || (!user ? teamId : '');
+  const orgShifts = effectiveFilterOrgId
+    ? shifts.filter((s) => !s.teamId || s.teamId === effectiveFilterOrgId)
+    : shifts;
   const weekStartMs = new Date(`${selectedWeekStart}T00:00:00`).getTime();
   const weekEndMs = weekStartMs + 7 * 86400000;
   const roleScopedShifts = orgShifts.filter((s) => {

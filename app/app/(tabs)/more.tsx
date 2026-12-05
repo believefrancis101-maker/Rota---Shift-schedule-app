@@ -75,9 +75,11 @@ export default function MoreScreen() {
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [feedbackText, setFeedbackText] = useState('');
 
-  const currentOrgId = teamId || user?.teamId || 'org-local';
-  const effectiveRole = getActiveOrgRole(user, currentOrgId) || 'STAFF';
-  const isManager = isActiveOrgManager(user, currentOrgId);
+  const activeOrgId = (user?.teamId || '').trim();
+  const currentOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
+  const effectiveRole = getActiveOrgRole(user, activeOrgId);
+  const isOwner = Boolean(activeOrgId && effectiveRole === 'OWNER');
+  const isManager = isActiveOrgManager(user, activeOrgId);
   const resolvedDeptLabel = resolveDepartmentLabel(departmentLabelByOrg, currentOrgId);
   const customDeptPlural = resolvedDeptLabel.plural;
   const customDeptSingular = resolvedDeptLabel.singular;
@@ -456,6 +458,7 @@ export default function MoreScreen() {
                           if (isCurrent) return;
                           try {
                             const sw = await switchOrganization(m.teamId);
+                            if (sw.teamId !== m.teamId) return;
                             const freshToken = useAuthStore.getState().accessToken;
                             if (freshToken) {
                               await syncFromServer(
@@ -500,7 +503,15 @@ export default function MoreScreen() {
               {renderGroup('TEAM REQUESTS & AVAILABILITY', managerRequestsRows)}
               {renderGroup(COPY.more.organizationGroup, organizationRows)}
               {renderGroup(COPY.more.reportsGroup, reportRows)}
-              {renderGroup(COPY.more.accountGroup, accountRows)}
+              {renderGroup(
+                COPY.more.accountGroup,
+                isOwner ? accountRows : accountRows.filter((r) => r.key !== 'billing')
+              )}
+              {!isOwner ? (
+                <Text style={{ fontSize: 12, color: '#64748B', paddingHorizontal: 4, marginBottom: 14 }}>
+                  Billing and subscription changes are managed by your organisation Owner. Please contact your organisation Owner regarding billing changes.
+                </Text>
+              ) : null}
             </>
           ) : (
             <>

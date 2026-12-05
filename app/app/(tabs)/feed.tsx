@@ -12,7 +12,7 @@ import { FlashList } from '@shopify/flash-list';
 import { Ionicons } from '@expo/vector-icons';
 import { useActivityFeed } from '../../hooks/useShifts';
 import { useScheduleStore } from '../../store/schedule';
-import { useAuthStore } from '../../store/auth';
+import { getActiveOrgRole, isActiveOrgManager, useAuthStore } from '../../store/auth';
 import { ResponsiveContainer } from '../../components/ResponsiveLayout';
 import { ListSkeleton, OfflineBanner, ErrorStateCard, EmptyStateCard } from '../../components/StateViews';
 import { COPY } from '../../constants/copy';
@@ -29,9 +29,10 @@ export default function InboxScreen() {
   const router = useRouter();
   const layout = useResponsiveLayout();
   const { user } = useAuthStore();
-  const isCompany = user?.role === 'OWNER' || user?.role === 'MANAGER';
-  const isConnectedToCompany =
-    isCompany || Boolean(user?.teamId || (user?.memberships && user.memberships.length > 0));
+  const activeOrgId = (user?.teamId || '').trim();
+  const activeOrgRole = getActiveOrgRole(user, activeOrgId);
+  const isCompany = isActiveOrgManager(user, activeOrgId);
+  const isConnectedToCompany = Boolean(activeOrgId && activeOrgRole);
 
   const {
     data,
@@ -46,12 +47,14 @@ export default function InboxScreen() {
   } = useActivityFeed();
 
   const localActivityFeed = useScheduleStore((s) => s.activityFeed);
+  const scheduleTeamId = useScheduleStore((s) => s.teamId);
   const readActivityIds = useScheduleStore((s) => s.readActivityIds);
   const markActivityRead = useScheduleStore((s) => s.markActivityRead);
   const syncStatus = useScheduleStore((s) => s.syncStatus);
+  const canDisplayOrgFeed = Boolean(isConnectedToCompany && scheduleTeamId === activeOrgId);
 
   // Prepend live tenant feed events ahead of server items (no demo data fallback)
-  const localItems: ActivityItem[] = isConnectedToCompany
+  const localItems: ActivityItem[] = canDisplayOrgFeed
     ? localActivityFeed.map((item) => ({
         id: item.id,
         type: item.type,
@@ -61,7 +64,7 @@ export default function InboxScreen() {
     : [];
 
   // Flatten server paginated pages into list without fabricated demo notifications
-  const serverItems: ActivityItem[] = isConnectedToCompany
+  const serverItems: ActivityItem[] = canDisplayOrgFeed
     ? data?.pages.flatMap((page) => page.items) || []
     : [];
   const displayItems: ActivityItem[] = [...localItems, ...serverItems];

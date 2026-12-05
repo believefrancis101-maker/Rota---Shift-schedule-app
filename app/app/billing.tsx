@@ -1,34 +1,73 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Alert, Platform } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useAuthStore } from '../store/auth';
-import { EmailVerificationModal } from '../components/EmailVerificationModal';
+import { getActiveOrgRole, useAuthStore } from '../store/auth';
 import { ResponsiveContainer } from '../components/ResponsiveLayout';
 import { useResponsiveLayout } from '../utils/responsive';
+import { API_BASE_URL } from '../utils/api';
+import {
+  describeProrationTiming,
+  formatUsdCents,
+  parseProrationPreview,
+  type ProrationPreview,
+} from '../utils/billingPreview';
 import {
   useScheduleStore,
   PlanTier,
+  SubscriptionStatus,
   PLAN_CONFIGS,
   getTrialStatusInfo,
 } from '../store/schedule';
 import { COPY } from '../constants/copy';
 import { PUBLIC_PLAN_CONFIG } from '../constants/plans';
 
-interface ProrationData {
-  daysRemaining: number;
-  totalCycleDays: number;
-  unusedCreditCents: number;
-  proratedNewCostCents: number;
-  chargeTodayCents: number;
-  monthlyTotalCents: number;
-  explanation: string;
+interface BillingSummary {
+  plan: PlanTier;
+  seatsLimit: number;
+  activeSeats: number;
+  pendingSeats: number;
+  subscriptionStatus: string;
+  trialEndsAt: string | null;
+}
+
+function isValidPlanTier(value: unknown): value is PlanTier {
+  return value === 'STARTER' || value === 'TEAM' || value === 'BUSINESS';
+}
+
+function parseBillingSummary(raw: unknown): BillingSummary | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (!isValidPlanTier(obj.plan)) return null;
+  if (typeof obj.seatsLimit !== 'number' || !Number.isFinite(obj.seatsLimit) || obj.seatsLimit <= 0) {
+    return null;
+  }
+  if (typeof obj.activeSeats !== 'number' || !Number.isFinite(obj.activeSeats) || obj.activeSeats < 0) {
+    return null;
+  }
+  if (typeof obj.pendingSeats !== 'number' || !Number.isFinite(obj.pendingSeats) || obj.pendingSeats < 0) {
+    return null;
+  }
+  if (typeof obj.subscriptionStatus !== 'string' || !obj.subscriptionStatus.trim()) {
+    return null;
+  }
+  if (obj.trialEndsAt !== null && typeof obj.trialEndsAt !== 'string') {
+    return null;
+  }
+  return {
+    plan: obj.plan,
+    seatsLimit: Math.floor(obj.seatsLimit),
+    activeSeats: Math.floor(obj.activeSeats),
+    pendingSeats: Math.floor(obj.pendingSeats),
+    subscriptionStatus: obj.subscriptionStatus,
+    trialEndsAt: obj.trialEndsAt,
+  };
 }
 
 export default function BillingScreen() {
   const router = useRouter();
-  const { user } = useAuthStore();
+  const { user, accessToken } = useAuthStore();
   const layout = useResponsiveLayout();
   const {
     plan,
@@ -36,14 +75,25 @@ export default function BillingScreen() {
     subscriptionStatus,
     trialEndsAt,
     teamMembers,
-    activatePlan,
+    teamId,
   } = useScheduleStore();
 
-  const isCompany = user?.role === 'OWNER' || user?.role === 'MANAGER';
-  const [verifyModalVisible, setVerifyModalVisible] = useState(false);
-  const [selectedPlan, setSelectedPlan] = useState<PlanTier>(plan || 'TEAM');
+  const activeOrgId = (user?.teamId || '').trim();
+  const syncedToActiveOrg = Boolean(activeOrgId && teamId === activeOrgId);
+  const activeOrgRole = getActiveOrgRole(user, activeOrgId);
+  const isOwner = Boolean(activeOrgId && activeOrgRole === 'OWNER');
+  const isManager = Boolean(activeOrgId && activeOrgRole === 'MANAGER');
+  const [serverBilling, setServerBilling] = useState<BillingSummary | null>(null);
+  const [serverPreview, setServerPreview] = useState<ProrationPreview | null>(null);
+  const [billingError, setBillingError] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [selectedPlan, setSelectedPlan] = useState<PlanTier>(
+    syncedToActiveOrg ? (plan || 'TEAM') : 'TEAM'
+  );
   const [targetSeats, setTargetSeats] = useState<number>(
-    seatsLimit || PLAN_CONFIGS[plan || 'TEAM'].includedSeats
+    syncedToActiveOrg
+      ? (seatsLimit || PLAN_CONFIGS[plan || 'TEAM'].includedSeats)
+      : PLAN_CONFIGS.TEAM.includedSeats
   );
   const [billingNotice, setBillingNotice] = useState<{ type: 'success' | 'warning'; text: string } | null>(null);
 
@@ -55,17 +105,145 @@ export default function BillingScreen() {
     }
   };
 
-  if (!isCompany) {
+  useEffect(() => {
+    let active = true;
+    if (!isOwner || !activeOrgId || !accessToken) {
+      setServerBilling(null);
+      setServerPreview(null);
+      setBillingError(null);
+      setPreviewError(null);
+      return () => { active = false; };
+    }
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/teams/${activeOrgId}/billing/summary`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const raw = await res.json();
+        const parsed = parseBillingSummary(raw);
+        if (!parsed) throw new Error('Malformed billing summary');
+        if (active) {
+          setServerBilling(parsed);
+          setBillingError(null);
+        }
+      } catch {
+        if (active) {
+          setServerBilling(null);
+          setBillingError('Billing information is temporarily unavailable.');
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [isOwner, activeOrgId, accessToken]);
+
+  useEffect(() => {
+    if (!serverBilling) return;
+    setSelectedPlan(serverBilling.plan);
+    setTargetSeats(serverBilling.seatsLimit);
+  }, [serverBilling]);
+
+  useEffect(() => {
+    let active = true;
+    if (!isOwner || !activeOrgId || !accessToken || !serverBilling) {
+      setServerPreview(null);
+      setPreviewError(null);
+      return () => { active = false; };
+    }
+    setServerPreview(null);
+    setPreviewError(null);
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/teams/${activeOrgId}/billing/proration-preview`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+          body: JSON.stringify({ targetPlan: selectedPlan, targetSeats }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const raw = await res.json();
+        const parsed = parseProrationPreview(raw);
+        if (!parsed) {
+          if (active) {
+            setServerPreview(null);
+            setPreviewError('Proration preview from the server is incomplete or unavailable.');
+          }
+          return;
+        }
+        if (active) {
+          setServerPreview(parsed);
+          setPreviewError(null);
+        }
+      } catch {
+        if (active) {
+          setServerPreview(null);
+          setPreviewError('Proration preview is temporarily unavailable.');
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [selectedPlan, targetSeats, serverBilling, isOwner, activeOrgId, accessToken]);
+
+  const authoritativePlan = serverBilling?.plan ?? (syncedToActiveOrg ? plan : 'STARTER');
+  const authoritativeStatus =
+    serverBilling?.subscriptionStatus ?? (syncedToActiveOrg ? subscriptionStatus : 'TRIALING');
+  const authoritativeTrialEndsAt =
+    serverBilling?.trialEndsAt ??
+    (syncedToActiveOrg ? trialEndsAt : undefined) ??
+    new Date(0).toISOString();
+  const authoritativeSeatsLimit =
+    serverBilling?.seatsLimit ?? (syncedToActiveOrg ? seatsLimit : 0);
+  const trialInfo = getTrialStatusInfo(authoritativeStatus as SubscriptionStatus, authoritativeTrialEndsAt);
+  const serverUsedSeats = serverBilling ? serverBilling.activeSeats + serverBilling.pendingSeats : null;
+  const usedSeats =
+    serverUsedSeats ??
+    (syncedToActiveOrg
+      ? teamMembers.filter((m) => m.membershipStatus === 'ACTIVE' || m.membershipStatus === 'PENDING').length
+      : 0);
+
+  const handlePickPlan = (tier: PlanTier) => {
+    if (!isOwner) return;
+    setSelectedPlan(tier);
+    setTargetSeats(PLAN_CONFIGS[tier].includedSeats);
+    setBillingNotice(null);
+  };
+
+  const adjustSeats = (delta: number) => {
+    if (!isOwner) return;
+    const cfg = PLAN_CONFIGS[selectedPlan];
+    if (!cfg.allowsExtraSeats) {
+      const msg = `${cfg.name} plan is fixed at ${cfg.includedSeats} seats. Choose Team or Business to add extra seats.`;
+      setBillingNotice({ type: 'warning', text: msg });
+      if (Platform.OS !== 'web') Alert.alert('Fixed Seat Cap', msg);
+      return;
+    }
+    setBillingNotice(null);
+    setTargetSeats(Math.max(cfg.includedSeats, targetSeats + delta));
+  };
+
+  const selectedCfg = PLAN_CONFIGS[selectedPlan];
+  const extraSeatsCount = Math.max(0, targetSeats - selectedCfg.includedSeats);
+
+  const handleManageSubscription = () => {
+    setBillingNotice({
+      type: 'warning',
+      text: 'Subscription purchases are completed in web billing. This screen never activates a paid plan locally.',
+    });
+  };
+
+  const timingDisplay = serverPreview ? describeProrationTiming(serverPreview, targetSeats) : null;
+
+  if (!isOwner) {
+    const restrictedTitle = isManager ? 'Organisation Owner Required' : 'Organization Access Only';
+    const restrictedMessage = isManager
+      ? 'Billing, subscription plans, and seat capacity purchases are restricted to your organisation Owner. Please contact your organisation Owner regarding billing changes.'
+      : !activeOrgId || !activeOrgRole
+        ? 'Active organisation Owner access could not be verified. Only an organisation Owner can access billing.'
+        : 'Billing and subscription plans are managed by your organisation Owner. Team member accounts do not have billing access.';
+
     return (
       <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>
         <View style={styles.topBar}>
-          <TouchableOpacity
-            onPress={handleBack}
-            style={styles.backButton}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel="Go back"
-          >
+          <TouchableOpacity onPress={handleBack} style={styles.backButton} hitSlop={8} accessibilityRole="button" accessibilityLabel="Go back">
             <Ionicons name="arrow-back" size={20} color="#0F172A" />
           </TouchableOpacity>
           <View style={{ flex: 1, marginLeft: 12 }}>
@@ -75,101 +253,12 @@ export default function BillingScreen() {
         </View>
         <View style={styles.restrictedBox}>
           <Ionicons name="lock-closed" size={42} color="#2563EB" />
-          <Text style={styles.restrictedTitle}>Organization Access Only</Text>
-          <Text style={styles.restrictedSub}>
-            Billing and subscription plans are managed by your organization owner. Team member accounts do not have billing access.
-          </Text>
+          <Text style={styles.restrictedTitle}>{restrictedTitle}</Text>
+          <Text style={styles.restrictedSub}>{restrictedMessage}</Text>
         </View>
       </SafeAreaView>
     );
   }
-
-  const trialInfo = getTrialStatusInfo(subscriptionStatus, trialEndsAt);
-  const activeCount = teamMembers.filter((m) => m.membershipStatus === 'ACTIVE').length;
-  const pendingCount = teamMembers.filter((m) => m.membershipStatus === 'PENDING').length;
-  const usedSeats = activeCount + pendingCount;
-
-  const handlePickPlan = (tier: PlanTier) => {
-    setSelectedPlan(tier);
-    setTargetSeats(PLAN_CONFIGS[tier].includedSeats);
-    setBillingNotice(null);
-  };
-
-  const adjustSeats = (delta: number) => {
-    const cfg = PLAN_CONFIGS[selectedPlan];
-    if (!cfg.allowsExtraSeats) {
-      const msg = `${cfg.name} plan is fixed at ${cfg.includedSeats} seats. Choose Team or Business to add extra seats.`;
-      setBillingNotice({ type: 'warning', text: msg });
-      if (Platform.OS !== 'web') {
-        Alert.alert('Fixed Seat Cap', msg);
-      }
-      return;
-    }
-    setBillingNotice(null);
-    const next = Math.max(cfg.includedSeats, targetSeats + delta);
-    setTargetSeats(next);
-  };
-
-  const calcPlanMonthlyCents = (tier: PlanTier, seats: number) => {
-    const cfg = PLAN_CONFIGS[tier];
-    const extra = Math.max(0, seats - cfg.includedSeats);
-    return cfg.priceMonthly * 100 + extra * cfg.extraSeatPrice * 100;
-  };
-
-  const calculateLocalProration = (target: PlanTier, seats: number): ProrationData => {
-    const newMonthlyCost = calcPlanMonthlyCents(target, seats);
-
-    if (subscriptionStatus === 'TRIALING' || trialInfo.isExpired) {
-      return {
-        daysRemaining: 30,
-        totalCycleDays: 30,
-        unusedCreditCents: 0,
-        proratedNewCostCents: newMonthlyCost,
-        chargeTodayCents: newMonthlyCost,
-        monthlyTotalCents: newMonthlyCost,
-        explanation: `Activating ${PLAN_CONFIGS[target].name} (${seats} seats) starts your 30-day cycle today at $${(newMonthlyCost / 100).toFixed(2)}/mo.`,
-      };
-    }
-
-    const currentCost = calcPlanMonthlyCents(plan, seatsLimit);
-    const totalCycleDays = 30;
-    const daysRemaining = 20;
-    const unusedCreditCents = Math.floor((currentCost * daysRemaining) / totalCycleDays);
-    const proratedNewCostCents = Math.floor((newMonthlyCost * daysRemaining) / totalCycleDays);
-    const chargeTodayCents = Math.max(0, proratedNewCostCents - unusedCreditCents);
-
-    return {
-      daysRemaining,
-      totalCycleDays,
-      unusedCreditCents,
-      proratedNewCostCents,
-      chargeTodayCents,
-      monthlyTotalCents: newMonthlyCost,
-      explanation:
-        newMonthlyCost === currentCost
-          ? `Active on ${PLAN_CONFIGS[target].name} (${seats} seats).`
-          : newMonthlyCost < currentCost
-          ? `Downgrade scheduled for end of billing cycle ($0.00 due today).`
-          : `Mid-cycle upgrade (${seats} seats): Unused credit $${(unusedCreditCents / 100).toFixed(2)}, remaining 20 days $${(proratedNewCostCents / 100).toFixed(2)}. Net due today: $${(chargeTodayCents / 100).toFixed(2)}.`,
-    };
-  };
-
-  const prorationPreview = calculateLocalProration(selectedPlan, targetSeats);
-  const selectedCfg = PLAN_CONFIGS[selectedPlan];
-  const extraSeatsCount = Math.max(0, targetSeats - selectedCfg.includedSeats);
-
-  const handleActivatePlan = () => {
-    if (user?.emailVerified === false) {
-      setVerifyModalVisible(true);
-      return;
-    }
-    activatePlan(selectedPlan, targetSeats);
-    const msg = `${selectedCfg.name} plan (${targetSeats} seats) is now active at $${(prorationPreview.monthlyTotalCents / 100).toFixed(2)}/mo.`;
-    setBillingNotice({ type: 'success', text: msg });
-    if (Platform.OS !== 'web') {
-      Alert.alert('Subscription Activated', msg);
-    }
-  };
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>
@@ -221,6 +310,12 @@ export default function BillingScreen() {
             </TouchableOpacity>
           </View>
         ) : null}
+        {billingError ? (
+          <View style={[styles.noticeBanner, styles.noticeBannerWarn]}>
+            <Ionicons name="alert-circle" size={17} color="#92400E" />
+            <Text style={[styles.noticeBannerText, { color: '#92400E' }]}>{billingError}</Text>
+          </View>
+        ) : null}
         {/* Hero Card */}
         <View style={[styles.headerCard, trialInfo.isExpired && { backgroundColor: '#DC2626' }]}>
           <Text style={styles.headerTitle}>
@@ -228,19 +323,19 @@ export default function BillingScreen() {
               ? 'Trial Expired • Read-Only Mode'
               : trialInfo.isTrialing
               ? COPY.trial.shortTrialPill(trialInfo.daysRemaining, PUBLIC_PLAN_CONFIG.trialDays)
-              : `${PLAN_CONFIGS[plan].name} Plan Active`}
+              : `${PLAN_CONFIGS[authoritativePlan].name} Plan Active`}
           </Text>
           <Text style={styles.headerSub}>
             {trialInfo.isExpired
-              ? 'Activate Starter, Team, or Business below to unlock editing & invites.'
+              ? 'Manage your subscription in web billing to unlock editing & invites.'
               : trialInfo.isTrialing
               ? COPY.trial.badgeTagline(PUBLIC_PLAN_CONFIG.trialDays, PUBLIC_PLAN_CONFIG.trialSeats)
-              : `${seatsLimit} total team seats allocated on your current cycle.`}
+              : `${authoritativeSeatsLimit} total team seats allocated on your current cycle.`}
           </Text>
           <View style={styles.banner}>
             <Ionicons name="people" size={13} color="#FFFFFF" style={{ marginRight: 6 }} />
             <Text style={styles.bannerText}>
-              Seats Used: {usedSeats} of {seatsLimit} committed
+              Seats Used: {usedSeats} of {authoritativeSeatsLimit} committed
             </Text>
           </View>
         </View>
@@ -255,7 +350,7 @@ export default function BillingScreen() {
           {(['STARTER', 'TEAM', 'BUSINESS'] as PlanTier[]).map((tier) => {
             const cfg = PLAN_CONFIGS[tier];
             const isSelected = selectedPlan === tier;
-            const isCurrentActive = subscriptionStatus === 'ACTIVE' && plan === tier;
+            const isCurrentActive = authoritativeStatus === 'ACTIVE' && authoritativePlan === tier;
             return (
               <TouchableOpacity
                 key={tier}
@@ -323,53 +418,76 @@ export default function BillingScreen() {
             <Text style={styles.prorationTitle}>Proration & Checkout</Text>
           </View>
 
-          <Text style={styles.explanationText}>{prorationPreview.explanation}</Text>
+          {serverPreview && timingDisplay ? (
+            <View
+              style={[
+                styles.timingPill,
+                timingDisplay.isScheduled ? styles.timingPillScheduled : styles.timingPillImmediate,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.timingPillText,
+                  timingDisplay.isScheduled ? styles.timingPillTextScheduled : styles.timingPillTextImmediate,
+                ]}
+              >
+                {timingDisplay.badgeText}
+              </Text>
+            </View>
+          ) : null}
+
+          <Text style={styles.explanationText}>
+            {serverPreview
+              ? serverPreview.breakdown.explanation
+              : previewError ?? billingError ?? 'Loading authoritative proration from the server…'}
+          </Text>
+          {timingDisplay ? (
+            <Text style={styles.timingHintText}>{timingDisplay.timingHint}</Text>
+          ) : null}
           <View style={styles.divider} />
 
-          <View style={styles.row}>
-            <Text style={styles.rowLabel}>Monthly Plan Rate ({targetSeats} seats):</Text>
-            <Text style={styles.rowValue}>${(prorationPreview.monthlyTotalCents / 100).toFixed(2)}/mo</Text>
-          </View>
-          <View style={styles.row}>
-            <Text style={styles.rowLabel}>Unused Cycle Credit:</Text>
-            <Text style={[styles.rowValue, { color: '#059669' }]}>
-              -${(prorationPreview.unusedCreditCents / 100).toFixed(2)}
-            </Text>
-          </View>
-          <View style={styles.totalRow}>
-            <Text style={styles.totalLabel}>Due Today:</Text>
-            <Text style={styles.totalAmount}>
-              ${(prorationPreview.chargeTodayCents / 100).toFixed(2)}
-            </Text>
-          </View>
+          {serverPreview && timingDisplay ? (
+            <>
+              <View style={styles.row}>
+                <Text style={styles.rowLabel}>{timingDisplay.rateLabel}</Text>
+                <Text style={styles.rowValue}>
+                  {formatUsdCents(serverPreview.breakdown.newPlanCostTotal)}/mo
+                </Text>
+              </View>
+              <View style={styles.row}>
+                <Text style={styles.rowLabel}>Unused Cycle Credit:</Text>
+                <Text style={[styles.rowValue, { color: '#059669' }]}>
+                  {serverPreview.scheduledForNextCycle
+                    ? formatUsdCents(serverPreview.breakdown.unusedCreditCents)
+                    : `-${formatUsdCents(serverPreview.breakdown.unusedCreditCents)}`}
+                </Text>
+              </View>
+              <View style={styles.totalRow}>
+                <Text style={styles.totalLabel}>
+                  {serverPreview.scheduledForNextCycle ? 'Due Today (Scheduled):' : 'Due Today:'}
+                </Text>
+                <Text style={styles.totalAmount}>
+                  {formatUsdCents(serverPreview.chargeTodayCents)}
+                </Text>
+              </View>
+            </>
+          ) : null}
 
           <TouchableOpacity
-            style={styles.checkoutButton}
+            style={[styles.checkoutButton, (!isOwner || !serverPreview) && { opacity: 0.5 }]}
             activeOpacity={0.85}
-            onPress={handleActivatePlan}
+            disabled={!isOwner || !serverPreview}
+            onPress={handleManageSubscription}
           >
-            <Ionicons name="checkmark-circle" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
+            <Ionicons name="information-circle" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
             <Text style={styles.checkoutText}>
-              Activate {selectedCfg.name} (${(prorationPreview.chargeTodayCents / 100).toFixed(2)})
+              {isOwner ? 'Manage subscription in web billing' : 'Only the organisation Owner can manage billing'}
             </Text>
           </TouchableOpacity>
         </View>
         </ResponsiveContainer>
       </ScrollView>
 
-      <EmailVerificationModal
-        visible={verifyModalVisible}
-        onClose={() => setVerifyModalVisible(false)}
-        contextSubtitle={COPY.emailVerification.gatePromptSub}
-        onVerified={() => {
-          activatePlan(selectedPlan, targetSeats);
-          const msg = `${selectedCfg.name} plan (${targetSeats} seats) is now active at $${(prorationPreview.monthlyTotalCents / 100).toFixed(2)}/mo.`;
-          setBillingNotice({ type: 'success', text: msg });
-          if (Platform.OS !== 'web') {
-            Alert.alert('Subscription Activated', msg);
-          }
-        }}
-      />
     </SafeAreaView>
   );
 }
@@ -483,7 +601,20 @@ const styles = StyleSheet.create({
   },
   boxTitleRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
   prorationTitle: { fontSize: 16, fontWeight: '800', color: '#0F172A' },
+  timingPill: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+    marginBottom: 8,
+  },
+  timingPillScheduled: { backgroundColor: '#FEF3C7' },
+  timingPillImmediate: { backgroundColor: '#DBEAFE' },
+  timingPillText: { fontSize: 11, fontWeight: '800' },
+  timingPillTextScheduled: { color: '#92400E' },
+  timingPillTextImmediate: { color: '#1D4ED8' },
   explanationText: { fontSize: 12, color: '#475569', lineHeight: 18 },
+  timingHintText: { fontSize: 11.5, color: '#64748B', marginTop: 4, lineHeight: 16 },
   divider: { height: 1, backgroundColor: '#EFF6FF', marginVertical: 12 },
   row: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 8 },
   rowLabel: { fontSize: 13, color: '#64748B' },

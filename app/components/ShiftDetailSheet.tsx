@@ -44,10 +44,11 @@ export function ShiftDetailSheet({ shift, visible, onClose }: ShiftDetailSheetPr
     updateShiftRotation,
     deleteShiftRotation,
   } = useScheduleStore();
+  const activeOrgId = (user?.teamId || '').trim();
+  const resolvedOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
   const customDeptSingular = useMemo(() => {
-    const id = teamId || user?.teamId || 'org-local';
-    return resolveDepartmentLabel(departmentLabelByOrg, id).singular;
-  }, [departmentLabelByOrg, teamId, user?.teamId]);
+    return resolveDepartmentLabel(departmentLabelByOrg, resolvedOrgId).singular;
+  }, [departmentLabelByOrg, resolvedOrgId]);
 
   const assignableMembers = useMemo(
     () => teamMembers.filter((m) => m.membershipStatus !== 'REJECTED'),
@@ -322,7 +323,7 @@ export function ShiftDetailSheet({ shift, visible, onClose }: ShiftDetailSheetPr
                   const detailsLine = formatEmployeeDetailsLine(member);
                   const avail = getMemberAvailabilityStatus(
                     {
-                      teamId: teamId || user?.teamId,
+                      teamId: activeOrgId || (!user ? teamId : undefined),
                       userId: member.userId || member.id,
                       invitedEmail: member.email,
                       staffName: member.name,

@@ -78,7 +78,7 @@ export default function WeeklyScheduleBuilderScreen() {
     copyPreviousWeekToDraft,
   } = useScheduleStore();
 
-  const activeTeamId = teamId || user?.teamId || '';
+  const activeTeamId = (user?.teamId || '').trim();
   const hasManagerRole = isActiveOrgManager(user, activeTeamId);
 
   const [activeTab, setActiveTab] = useState<BuilderTab>('SCHEDULE');

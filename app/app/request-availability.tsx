@@ -38,7 +38,7 @@ export default function RequestAvailabilityScreen() {
   const { availability, employeeAvailabilityByKey, teamId, submitAvailabilityRequest } =
     useScheduleStore();
 
-  const activeTeamId = teamId || user?.teamId || '';
+  const activeTeamId = (user?.teamId || '').trim();
   const scopedKey = getEmployeeAvailabilityKey(activeTeamId, {
     userId: user?.id,
     staffName: user?.name,

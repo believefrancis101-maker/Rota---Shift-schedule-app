@@ -67,7 +67,8 @@ export function ShiftFormSheet({
     createShiftRotation,
   } = useScheduleStore();
 
-  const currentOrgId = teamId || user?.teamId || 'org-local';
+  const activeOrgId = (user?.teamId || '').trim();
+  const currentOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
   const orgBranches = useMemo(
     () => activeDepartmentNames(departmentItems, currentOrgId, 'Branches'),
     [departmentItems, currentOrgId]
@@ -236,7 +237,7 @@ export function ShiftFormSheet({
       try {
         await createShiftRotation(
           {
-            teamId: user?.teamId,
+            teamId: activeOrgId || undefined,
             teamName: user?.teamName,
             roleRequired: roleTitle.trim(),
             department: unit.trim() || 'General',

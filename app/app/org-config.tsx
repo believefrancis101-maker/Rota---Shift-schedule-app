@@ -11,7 +11,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useAuthStore } from '../store/auth';
+import { isActiveOrgManager, useAuthStore } from '../store/auth';
 import { useScheduleStore, resolveDepartmentCategory } from '../store/schedule';
 import { KeyboardSafeView } from '../components/KeyboardSafeView';
 import { ResponsiveContainer } from '../components/ResponsiveLayout';
@@ -48,7 +48,7 @@ const CATEGORY_TAB_CONFIG: Record<
 export default function OrgConfigScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ tab?: string }>();
-  const { user } = useAuthStore();
+  const { user, accessToken } = useAuthStore();
   const {
     teamId,
     companyName,
@@ -93,7 +93,10 @@ export default function OrgConfigScreen() {
     }
   }, [params.tab]);
 
-  const currentOrgId = teamId || user?.teamId || 'org-local';
+  const activeOrgId = (user?.teamId || '').trim();
+  const isAuthenticatedUser = Boolean(user && accessToken && !accessToken.startsWith('demo_'));
+  const hasManagerAccess = !isAuthenticatedUser || isActiveOrgManager(user, activeOrgId);
+  const currentOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
 
   const getActiveByCategory = (cat: string) =>
     [...departmentItems]
@@ -248,6 +251,33 @@ export default function OrgConfigScreen() {
       Alert.alert(COPY.departments.archiveBlockedTitle, e.message);
     }
   };
+
+  if (!hasManagerAccess) {
+    return (
+      <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>
+        <View style={{ flex: 1, justifyContent: 'center', padding: 24, gap: 12 }}>
+          <Text style={{ fontSize: 18, fontWeight: '800', color: '#0F172A' }}>
+            Manager or Owner Access Required
+          </Text>
+          <Text style={{ fontSize: 14, color: '#475569', lineHeight: 20 }}>
+            You need active Manager or Owner access for the selected organisation to manage workspace configuration.
+          </Text>
+          <TouchableOpacity
+            style={{
+              alignSelf: 'flex-start',
+              backgroundColor: '#2563EB',
+              paddingHorizontal: 16,
+              paddingVertical: 10,
+              borderRadius: 10,
+            }}
+            onPress={() => router.back()}
+          >
+            <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Go Back</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>

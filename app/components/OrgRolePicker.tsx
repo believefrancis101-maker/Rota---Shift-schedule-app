@@ -44,12 +44,13 @@ export function OrgRolePicker({
   const appTheme = useAppTheme();
   const palette = themed ? appTheme : LIGHT_THEME;
 
-  const userTeamId = useAuthStore((s) => s.user?.teamId);
+  const authUser = useAuthStore((s) => s.user);
   const teamId = useScheduleStore((s) => s.teamId);
   const orgRoles = useScheduleStore((s) => s.orgRoles);
   const addOrgRole = useScheduleStore((s) => s.addOrgRole);
 
-  const currentOrgId = teamId || userTeamId || 'org-local';
+  const activeOrgId = (authUser?.teamId || '').trim();
+  const currentOrgId = activeOrgId || (!authUser ? teamId : '') || 'org-local';
 
   const activeRoles = useMemo(
     () =>

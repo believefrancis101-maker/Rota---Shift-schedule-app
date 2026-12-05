@@ -32,7 +32,7 @@ export default function ReportAbsenceScreen() {
   const { user, accessToken } = useAuthStore();
   const { shifts, teamId, submitAbsenceReport } = useScheduleStore();
 
-  const activeTeamId = teamId || user?.teamId;
+  const activeTeamId = (user?.teamId || '').trim();
   const myUpcomingShifts = useMemo(
     () =>
       shifts.filter((s) => {

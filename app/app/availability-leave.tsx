@@ -38,7 +38,7 @@ export default function MyAvailabilityScreen() {
 
   const [refreshing, setRefreshing] = useState(false);
 
-  const activeTeamId = teamId || user?.teamId || '';
+  const activeTeamId = (user?.teamId || '').trim();
   const scopedKey = getEmployeeAvailabilityKey(activeTeamId, {
     userId: user?.id,
     staffName: user?.name,

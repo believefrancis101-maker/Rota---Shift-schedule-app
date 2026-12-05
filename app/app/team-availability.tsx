@@ -32,7 +32,7 @@ export default function TeamAvailabilityOverviewScreen() {
     fetchRequestsBundle,
   } = useScheduleStore();
 
-  const activeTeamId = teamId || user?.teamId || '';
+  const activeTeamId = (user?.teamId || '').trim();
   const hasManagerRole = isActiveOrgManager(user, activeTeamId);
   const [searchQuery, setSearchQuery] = useState('');
   const [refreshing, setRefreshing] = useState(false);

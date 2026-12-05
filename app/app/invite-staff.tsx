@@ -14,7 +14,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useAuthStore } from '../store/auth';
+import { getActiveOrgRole, useAuthStore } from '../store/auth';
 import { useScheduleStore, PLAN_CONFIGS, getTrialStatusInfo } from '../store/schedule';
 import { FieldError, FormErrorBanner } from '../components/FieldError';
 import { KeyboardSafeView } from '../components/KeyboardSafeView';
@@ -28,8 +28,9 @@ import { COPY } from '../constants/copy';
 export default function InviteStaffScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ tab?: string }>();
-  const { accessToken } = useAuthStore();
+  const { user, accessToken } = useAuthStore();
   const {
+    teamId,
     companyName,
     plan,
     seatsLimit,
@@ -42,6 +43,9 @@ export default function InviteStaffScreen() {
     sendStaffInvite,
   } = useScheduleStore();
 
+  const activeOrgId = (user?.teamId || '').trim();
+  const activeOrgRole = getActiveOrgRole(user, activeOrgId);
+  const isOwner = Boolean(activeOrgId && activeOrgRole === 'OWNER');
   const trialInfo = getTrialStatusInfo(subscriptionStatus, trialEndsAt);
   const requireJoinApproval = userSettings.requireJoinApproval !== false;
 
@@ -154,10 +158,14 @@ export default function InviteStaffScreen() {
     } catch (err: any) {
       setFormError(err.message);
       const isSeatLimit = /seat limit|upgrade/i.test(err.message || '');
+      const managerSeatMessage =
+        isSeatLimit && !isOwner
+          ? `${err.message} Please contact your organisation Owner regarding billing or seat upgrades.`
+          : err.message;
       Alert.alert(
         isSeatLimit ? 'Seat Limit Reached' : 'Could Not Send Invite',
-        err.message,
-        isSeatLimit
+        managerSeatMessage,
+        isSeatLimit && isOwner
           ? [
               { text: 'Cancel', style: 'cancel' },
               { text: 'Upgrade Plan', onPress: () => router.push('/billing') },
@@ -253,17 +261,26 @@ export default function InviteStaffScreen() {
               </View>
             </View>
 
-            {atLimit && (
-              <TouchableOpacity
-                style={styles.upgradeBannerBtn}
-                onPress={() => router.push('/billing')}
-              >
-                <Ionicons name="arrow-up-circle" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
-                <Text style={styles.upgradeBannerText}>
-                  Seat limit reached — Upgrade plan for more team members
-                </Text>
-              </TouchableOpacity>
-            )}
+            {atLimit ? (
+              isOwner ? (
+                <TouchableOpacity
+                  style={styles.upgradeBannerBtn}
+                  onPress={() => router.push('/billing')}
+                >
+                  <Ionicons name="arrow-up-circle" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+                  <Text style={styles.upgradeBannerText}>
+                    Seat limit reached — Upgrade plan for more team members
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <View style={styles.upgradeBannerBtn}>
+                  <Ionicons name="information-circle" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+                  <Text style={styles.upgradeBannerText}>
+                    Seat limit reached — Contact your organisation Owner regarding billing or seat upgrades
+                  </Text>
+                </View>
+              )
+            ) : null}
           </View>
 
           {/* Assign Role Section */}

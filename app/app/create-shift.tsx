@@ -13,7 +13,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { useAuthStore } from '../store/auth';
+import { isActiveOrgManager, useAuthStore } from '../store/auth';
 import {
   useScheduleStore,
   detectLocalShiftConflicts,
@@ -47,7 +47,10 @@ export default function CreateShiftScreen() {
     deleteShiftRotation,
   } = useScheduleStore();
 
-  const currentOrgId = teamId || user?.teamId || 'org-local';
+  const activeOrgId = (user?.teamId || '').trim();
+  const isAuthenticatedUser = Boolean(user && accessToken && !accessToken.startsWith('demo_'));
+  const hasManagerAccess = !isAuthenticatedUser || isActiveOrgManager(user, activeOrgId);
+  const currentOrgId = activeOrgId || (!user ? teamId : '') || 'org-local';
   const orgBranches = useMemo(
     () => activeDepartmentNames(departmentItems, currentOrgId, 'Branches'),
     [departmentItems, currentOrgId]
@@ -206,7 +209,7 @@ export default function CreateShiftScreen() {
 
         await createShiftRotation(
           {
-            teamId: user?.teamId,
+            teamId: activeOrgId || undefined,
             teamName: user?.teamName,
             roleRequired: roleTitle.trim(),
             department: department.trim() || 'General',
@@ -271,6 +274,33 @@ export default function CreateShiftScreen() {
       },
     ]);
   };
+
+  if (!hasManagerAccess) {
+    return (
+      <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>
+        <View style={{ flex: 1, justifyContent: 'center', padding: 24, gap: 12 }}>
+          <Text style={{ fontSize: 18, fontWeight: '800', color: '#0F172A' }}>
+            Manager or Owner Access Required
+          </Text>
+          <Text style={{ fontSize: 14, color: '#475569', lineHeight: 20 }}>
+            You need active Manager or Owner access for the selected organisation to create or edit shifts.
+          </Text>
+          <TouchableOpacity
+            style={{
+              alignSelf: 'flex-start',
+              backgroundColor: '#2563EB',
+              paddingHorizontal: 16,
+              paddingVertical: 10,
+              borderRadius: 10,
+            }}
+            onPress={() => router.back()}
+          >
+            <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Go Back</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom', 'left', 'right']}>

@@ -85,6 +85,7 @@ export default function AuthScreen() {
   } = useScheduleStore();
 
   const parsedInvite = parseInviteDeepLink({ params });
+  const personalInviteToken = parsedInvite.token;
   const launchedViaInvite = parsedInvite.isInvite || params.accountType === 'WORKER';
   const paramType: AccountType =
     params.accountType === 'COMPANY' || params.accountType === 'WORKER'
@@ -614,6 +615,9 @@ export default function AuthScreen() {
             accountType === 'WORKER' && inviteCode.trim()
               ? inviteCode.trim().toUpperCase()
               : undefined,
+          ...(accountType === 'WORKER' && personalInviteToken
+            ? { inviteToken: personalInviteToken }
+            : {}),
         }),
       });
       const data = await res.json();
@@ -684,17 +688,19 @@ export default function AuthScreen() {
         let offlineWorkerTeamName: string | undefined;
         let offlineStatus: 'PENDING' | 'ACTIVE' | 'UNASSIGNED' = 'UNASSIGNED';
         const matched = await lookupPendingInvitesByEmail(email.trim());
+        const codeToJoin = inviteCode.trim() || matched[0]?.inviteCode || '';
 
-        if (inviteCode.trim()) {
-          const joined = await joinCompanyByInvite(inviteCode.trim(), name.trim(), email.trim());
+        if (codeToJoin) {
+          const joined = await joinCompanyByInvite(
+            codeToJoin,
+            name.trim(),
+            email.trim(),
+            undefined,
+            personalInviteToken
+          );
           offlineWorkerTeamId = joined.teamId;
           offlineWorkerTeamName = joined.companyName;
-          offlineStatus = joined.membershipStatus;
-        } else if (matched.length > 0) {
-          const joined = await joinCompanyByInvite(matched[0].inviteCode, name.trim(), email.trim());
-          offlineWorkerTeamId = joined.teamId;
-          offlineWorkerTeamName = joined.companyName;
-          offlineStatus = 'ACTIVE';
+          offlineStatus = personalInviteToken ? joined.membershipStatus : 'PENDING';
         } else {
           clearForUnassignedWorker();
         }
