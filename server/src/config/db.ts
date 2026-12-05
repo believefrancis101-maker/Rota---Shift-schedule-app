@@ -153,7 +153,8 @@ export async function withTenantTransaction<T>(
 export async function withTenantPgClient<T>(
   teamId: string,
   fn: (client: pg.PoolClient) => Promise<T>,
-  pool: pg.Pool = primaryPool
+  pool: pg.Pool = primaryPool,
+  options?: { isolationLevel?: 'READ COMMITTED' | 'REPEATABLE READ' }
 ): Promise<T> {
   const cleanTeamId = typeof teamId === 'string' ? teamId.trim() : '';
   if (!cleanTeamId) {
@@ -161,7 +162,11 @@ export async function withTenantPgClient<T>(
   }
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
+    const beginSql =
+      options?.isolationLevel === 'REPEATABLE READ'
+        ? 'BEGIN ISOLATION LEVEL REPEATABLE READ'
+        : 'BEGIN';
+    await client.query(beginSql);
     await client.query('SET LOCAL ROLE rota_app');
     await client.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [cleanTeamId]);
     const result = await fn(client);

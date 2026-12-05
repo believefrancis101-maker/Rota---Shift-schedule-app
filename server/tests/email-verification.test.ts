@@ -147,7 +147,7 @@ describe('Post-Onboarding Email Verification Flow', () => {
     const loginBody: any = await loginRes.json();
     expect(loginBody.user?.emailVerified).toBe(true);
 
-    // 7. Invites & billing activation are now unlocked
+    // 7. Invites are now unlocked; legacy billing activation remains disabled
     const allowedInvite = await fetch(`${baseUrl}/api/teams/${teamId}/invites`, {
       method: 'POST',
       headers: authHeaders,
@@ -168,7 +168,9 @@ describe('Post-Onboarding Email Verification Flow', () => {
     expect(bounceHtml).toContain('Sign Up in Browser');
     expect(bounceHtml).toContain('/invite?token=');
 
-    const allowedBilling = await fetch(`${baseUrl}/api/teams/${teamId}/billing/activate`, {
+    // Legacy billing activation is disabled: verified email does not re-enable
+    // an endpoint that mutates plan/seat entitlement.
+    const disabledBilling = await fetch(`${baseUrl}/api/teams/${teamId}/billing/activate`, {
       method: 'POST',
       headers: authHeaders,
       body: JSON.stringify({
@@ -176,6 +178,8 @@ describe('Post-Onboarding Email Verification Flow', () => {
         targetSeats: 15,
       }),
     });
-    expect(allowedBilling.status).toBe(200);
+    expect(disabledBilling.status).toBe(410);
+    const disabledBillingBody: any = await disabledBilling.json();
+    expect(disabledBillingBody.code).toBe('BILLING_CHANGE_REQUIRES_SCHEDULED_FLOW');
   });
 });

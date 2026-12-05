@@ -57,62 +57,59 @@ export function decodeCursor(cursor: string): { createdAt: Date; id: string } {
 export async function getActivityFeedCursorPaginated(
   dbPool: pg.Pool,
   teamId: string,
-  options: { cursor?: string; limit?: number; viewerRole?: string; viewerUserId?: string } = {}
+  options: {
+    cursor?: string;
+    limit?: number;
+    viewerRole?: string;
+    viewerUserId?: string;
+    allowedBranches?: string[] | null;
+  } = {}
 ): Promise<PaginatedResult<ActivityFeedItem>> {
-  const limit = Math.min(Math.max(options.limit || 20, 1), 100);
+  const numericLimit = typeof options.limit === 'number' && Number.isFinite(options.limit) ? options.limit : 20;
+  const limit = Math.min(Math.max(numericLimit, 1), 100);
   // Fetch limit + 1 to reliably determine hasMore without a separate COUNT query
   const fetchLimit = limit + 1;
 
-  const isStaffViewer = options.viewerRole === 'STAFF' && Boolean(options.viewerUserId);
-  let queryText = '';
-  let params: any[] = [];
+  const conditions: string[] = ['team_id = $1'];
+  const params: any[] = [teamId];
+
+  if (options.viewerRole === 'STAFF' && options.viewerUserId) {
+    params.push(options.viewerUserId);
+    conditions.push(`(COALESCE(visibility, 'ALL') = 'ALL' OR target_user_id = $${params.length})`);
+  }
+
+  if (Array.isArray(options.allowedBranches)) {
+    const normalized = Array.from(
+      new Set(options.allowedBranches.map((b) => String(b || '').trim().toLowerCase()).filter(Boolean))
+    );
+    if (normalized.length === 0) {
+      return { items: [], nextCursor: null, hasMore: false, limit };
+    }
+    params.push(normalized);
+    if (options.viewerUserId) {
+      params.push(options.viewerUserId);
+      conditions.push(
+        `(LOWER(BTRIM(details->>'branch')) = ANY($${params.length - 1}) OR ((details->>'branch' IS NULL OR BTRIM(details->>'branch') = '') AND (actor_id = $${params.length} OR target_user_id = $${params.length})))`
+      );
+    } else {
+      conditions.push(`LOWER(BTRIM(details->>'branch')) = ANY($${params.length})`);
+    }
+  }
 
   if (options.cursor) {
     const { createdAt, id } = decodeCursor(options.cursor);
-    if (isStaffViewer) {
-      queryText = `
-        SELECT id, team_id, actor_id, type, details, created_at
-        FROM activity_feed
-        WHERE team_id = $1
-          AND (COALESCE(visibility, 'ALL') = 'ALL' OR target_user_id = $4)
-          AND (created_at, id) < ($2, $3)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $5;
-      `;
-      params = [teamId, createdAt.toISOString(), id, options.viewerUserId, fetchLimit];
-    } else {
-      queryText = `
-        SELECT id, team_id, actor_id, type, details, created_at
-        FROM activity_feed
-        WHERE team_id = $1
-          AND (created_at, id) < ($2, $3)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $4;
-      `;
-      params = [teamId, createdAt.toISOString(), id, fetchLimit];
-    }
-  } else {
-    if (isStaffViewer) {
-      queryText = `
-        SELECT id, team_id, actor_id, type, details, created_at
-        FROM activity_feed
-        WHERE team_id = $1
-          AND (COALESCE(visibility, 'ALL') = 'ALL' OR target_user_id = $2)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $3;
-      `;
-      params = [teamId, options.viewerUserId, fetchLimit];
-    } else {
-      queryText = `
-        SELECT id, team_id, actor_id, type, details, created_at
-        FROM activity_feed
-        WHERE team_id = $1
-        ORDER BY created_at DESC, id DESC
-        LIMIT $2;
-      `;
-      params = [teamId, fetchLimit];
-    }
+    params.push(createdAt.toISOString(), id);
+    conditions.push(`(created_at, id) < ($${params.length - 1}, $${params.length})`);
   }
+
+  params.push(fetchLimit);
+  const queryText = `
+    SELECT id, team_id, actor_id, type, details, created_at
+    FROM activity_feed
+    WHERE ${conditions.join('\n      AND ')}
+    ORDER BY created_at DESC, id DESC
+    LIMIT $${params.length};
+  `;
 
   const result = await withTenantPgClient(
     teamId,

@@ -1,7 +1,9 @@
 import type { Express, Request, Response, RequestHandler } from 'express';
 import crypto from 'crypto';
 import type { Pool } from 'pg';
+import { sql } from 'kysely';
 import { withTenantPgClient, withTenantTransaction } from '../../config/db.js';
+import { canAccessBranch, type WorkplaceScope } from '../auth/authorization.js';
 import {
   doesShiftConflictWithAvailability,
   doesShiftOverlapTimeOff,
@@ -35,6 +37,12 @@ export interface RequestRoutesDeps {
   enforceTenantIsolation: RequestHandler;
   requireRole: (roles: Array<'OWNER' | 'MANAGER' | 'STAFF'>) => RequestHandler;
   requireActiveWorkspace: RequestHandler;
+  requireOrgAccess?: (opts?: {
+    allowedRoles?: Array<'OWNER' | 'MANAGER' | 'STAFF'>;
+    requiredPermissions?: string[];
+    requiredAnyPermissions?: string[];
+    requireManagerConfigured?: boolean;
+  }) => RequestHandler;
   primaryPool: Pool;
   getDbClientForRead: (userId?: string) => Promise<Pool>;
   isInMemoryFallbackAllowed: () => boolean;
@@ -48,6 +56,8 @@ export interface RequestRoutesDeps {
     role?: string;
     assignedBranch?: string | null;
     authorizedBranches?: string[] | null;
+    dbUnavailable?: boolean;
+    isOrgWide?: boolean;
   }>;
   inMemoryAvailabilityByTeamUser: Map<string, { teamId: string; userId: string; days: any[] }>;
   inMemoryAvailabilityHistoryByTeam: Map<string, any[]>;
@@ -115,6 +125,363 @@ function resolveRequestedMemberInfo(
     companyStaffId: member?.companyStaffId ?? uMem?.companyStaffId ?? null,
     role: (member?.role || uMem?.role) as 'OWNER' | 'MANAGER' | 'STAFF' | undefined,
   };
+}
+
+function getActorWorkplaceScope(req: Request): WorkplaceScope | null {
+  const scope = (req as any).orgScope as WorkplaceScope | undefined;
+  if (!scope || typeof scope !== 'object') return null;
+  if (String(scope.teamId || '') !== String(req.params.teamId || '')) return null;
+  return scope;
+}
+
+type TargetAccessResult =
+  | { ok: true }
+  | { ok: false; status: number; body: { error: string; code?: string; details?: any } };
+
+type TxOrClient = {
+  query?: (text: string, params?: any[]) => Promise<{ rows: any[]; rowCount?: number | null }>;
+  selectFrom?: (...args: any[]) => any;
+  executeQuery?: (...args: any[]) => any;
+};
+
+function normalizeBranchValue(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t ? t : null;
+}
+
+function normalizeBranchArray(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const b of v) {
+    const n = normalizeBranchValue(b);
+    if (n && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+function computeCompleteTargetWorkplaceSet(assignedBranch: unknown, authorizedBranches: unknown): { ok: true; branches: string[] } | { ok: false; reason: string } {
+  const assigned = normalizeBranchValue(assignedBranch);
+  const authorized = normalizeBranchArray(authorizedBranches);
+  // IMPL-3.1-002: assigned_branch and authorized_branches have inconsistent legacy semantics.
+  // An inconsistent mapping is quarantined/fail-closed rather than broadened into a grant.
+  if (authorized.length > 0 && assigned && !authorized.some((b) => b.toLowerCase() === assigned.toLowerCase())) {
+    return { ok: false, reason: 'INCONSISTENT_WORKPLACE_MAPPING' };
+  }
+  // Preserve distinction: do not silently merge DB semantics. The union below is used only as a
+  // fail-closed authorization set and supports the "every workplace" PD-3.0-013 check.
+  const all = Array.from(new Set([...(assigned ? [assigned] : []), ...authorized]));
+  if (all.length === 0) {
+    return { ok: false, reason: 'TARGET_WORKPLACE_SCOPE_UNVERIFIABLE' };
+  }
+  if (all.some((b) => !b || typeof b !== 'string')) {
+    return { ok: false, reason: 'TARGET_WORKPLACE_SCOPE_UNVERIFIABLE' };
+  }
+  return { ok: true, branches: all };
+}
+
+async function getScopeFromDb(db: TxOrClient, teamId: string, userId: string): Promise<{
+  exists: boolean;
+  membershipId?: string;
+  membershipStatus?: string;
+  role?: string;
+  assignedBranch?: string | null;
+  authorizedBranches?: string[] | null;
+  isOrgWide?: boolean;
+  dbUnavailable?: boolean;
+}> {
+  let row: any;
+  if (typeof db.query === 'function') {
+    const res = await db.query(
+      `SELECT id, role, membership_status, assigned_branch, authorized_branches
+       FROM team_memberships
+       WHERE team_id = $1 AND user_id = $2
+       LIMIT 1`,
+      [teamId, userId]
+    );
+    row = res.rows?.[0];
+  } else {
+    const res: any = await sql<any>`
+      SELECT id, role, membership_status, assigned_branch, authorized_branches
+      FROM team_memberships
+      WHERE team_id = ${teamId} AND user_id = ${userId}
+      LIMIT 1
+    `.execute(db as any);
+    row = Array.isArray(res?.rows) ? res.rows[0] : Array.isArray(res) ? res[0] : undefined;
+  }
+  if (!row) return { exists: false };
+  const role = String(row.role || '').toUpperCase();
+  const status = String(row.membership_status || '').toUpperCase();
+  const assigned = normalizeBranchValue(row.assigned_branch);
+  const authorized = normalizeBranchArray(row.authorized_branches);
+  const isOrgWide = role === 'OWNER' && authorized.length === 0 && !assigned;
+  return {
+    exists: true,
+    membershipId: row.id ? String(row.id) : undefined,
+    membershipStatus: status,
+    role,
+    assignedBranch: row.assigned_branch ?? null,
+    authorizedBranches: Array.isArray(row.authorized_branches) ? row.authorized_branches : (row.authorized_branches == null ? null : []),
+    isOrgWide,
+  };
+}
+
+async function hasPermissionGrantInTx(db: TxOrClient, teamId: string, membershipId: string, permissionId: string): Promise<boolean> {
+  let row: any;
+  if (typeof db.query === 'function') {
+    const res = await db.query(
+      `SELECT 1 AS ok FROM membership_permission_grants
+       WHERE team_id = $1 AND membership_id = $2 AND permission_id = $3
+       LIMIT 1`,
+      [teamId, membershipId, permissionId]
+    );
+    row = res.rows?.[0];
+  } else {
+    const res: any = await sql<any>`
+      SELECT 1 AS ok
+      FROM membership_permission_grants
+      WHERE team_id = ${teamId} AND membership_id = ${membershipId} AND permission_id = ${permissionId}
+      LIMIT 1
+    `.execute(db as any);
+    row = Array.isArray(res?.rows) ? res.rows[0] : Array.isArray(res) ? res[0] : undefined;
+  }
+  return Boolean(row);
+}
+
+function toDateOnly(v: unknown): string | null {
+  if (v == null || v === '') return null;
+  if (v instanceof Date && !isNaN(v.getTime())) return v.toISOString().slice(0, 10);
+  const s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (m) return m[1];
+  const d = new Date(s);
+  if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  return null;
+}
+
+async function getAffectedShiftBranchesInPeriod(
+  db: TxOrClient,
+  teamId: string,
+  targetUserId: string,
+  period: { start: string; end?: string | null }
+): Promise<{ ok: true; branches: string[] } | { ok: false; dbUnavailable?: boolean; reason: string }> {
+  const start = toDateOnly(period.start);
+  const end = toDateOnly(period.end);
+  if (!start) {
+    return { ok: false, reason: 'INVALID_RELEVANT_PERIOD' };
+  }
+  if (period.end != null && period.end !== '' && !end) {
+    return { ok: false, reason: 'INVALID_RELEVANT_PERIOD' };
+  }
+  // Existing affected shifts must be checked (PD-3.0-013 rule 6). Include shifts overlapping the
+  // relevant period. Open-ended end means from start onward.
+  let rows: any[] = [];
+  if (typeof db.query === 'function') {
+    const res = await db.query(
+      `SELECT DISTINCT COALESCE(NULLIF(TRIM(branch), ''), NULL) AS branch
+       FROM shifts
+       WHERE team_id = $1
+         AND user_id = $2
+         AND start_time::date <= COALESCE($4::date, 'infinity'::date)
+         AND end_time::date >= $3::date`,
+      [teamId, targetUserId, start, end]
+    );
+    rows = Array.isArray(res?.rows) ? res.rows : [];
+  } else {
+    const res: any = await sql<any>`
+      SELECT DISTINCT COALESCE(NULLIF(TRIM(branch), ''), NULL) AS branch
+      FROM shifts
+      WHERE team_id = ${teamId}
+        AND user_id = ${targetUserId}
+        AND start_time::date <= COALESCE(${end}::date, 'infinity'::date)
+        AND end_time::date >= ${start}::date
+    `.execute(db as any);
+    rows = Array.isArray(res?.rows) ? res.rows : Array.isArray(res) ? res : [];
+  }
+  const branches: string[] = [];
+  for (const r of rows) {
+    const b = normalizeBranchValue(r.branch);
+    if (!b) {
+      return { ok: false, reason: 'AFFECTED_SHIFT_WORKPLACE_UNVERIFIABLE' };
+    }
+    if (!branches.includes(b)) branches.push(b);
+  }
+  return { ok: true, branches };
+}
+
+async function ensureActorCanManageTargetMember(
+  req: Request,
+  teamId: string,
+  targetUserId: string,
+  deps: RequestRoutesDeps,
+  resourceLabel: string,
+  opts?: {
+    db?: TxOrClient;
+    relevantPeriod?: { start: string; end?: string | null };
+    requiredPermission?: string;
+  }
+): Promise<TargetAccessResult> {
+  const reqActorScope = getActorWorkplaceScope(req);
+  if (!reqActorScope) {
+    return { ok: false, status: 403, body: { error: 'Organisation authorization scope is missing.', code: 'MEMBERSHIP_NOT_FOUND' } };
+  }
+
+  const db = opts?.db;
+  let actorScope: WorkplaceScope = reqActorScope;
+  let targetScope: {
+    exists: boolean;
+    membershipStatus?: string;
+    role?: string;
+    assignedBranch?: string | null;
+    authorizedBranches?: string[] | null;
+    isOrgWide?: boolean;
+    dbUnavailable?: boolean;
+  };
+
+  if (db) {
+    try {
+      const actorDb = await getScopeFromDb(db, teamId, req.user!.id);
+      if (!actorDb.exists || String(actorDb.membershipStatus || '').toUpperCase() !== 'ACTIVE') {
+        return { ok: false, status: 403, body: { error: 'Active organisation membership required.', code: 'MEMBERSHIP_NOT_FOUND' } };
+      }
+      const actorRole = String(actorDb.role || '').toUpperCase();
+      let actorBranches: string[] = [];
+      if (!actorDb.isOrgWide) {
+        const actorWorkplaces = computeCompleteTargetWorkplaceSet(actorDb.assignedBranch, actorDb.authorizedBranches);
+        if (!actorWorkplaces.ok) {
+          return {
+            ok: false,
+            status: 403,
+            body: { error: 'Organisation authorization scope is ambiguous or incomplete.', code: 'WORKPLACE_SCOPE_UNVERIFIABLE', details: { reason: actorWorkplaces.reason } },
+          };
+        }
+        actorBranches = actorWorkplaces.branches;
+      }
+
+      const actorMembershipId = actorDb.membershipId || reqActorScope.membershipId;
+      if (opts?.requiredPermission && actorRole !== 'OWNER') {
+        if (!actorMembershipId || !(await hasPermissionGrantInTx(db, teamId, actorMembershipId, opts.requiredPermission))) {
+          return {
+            ok: false,
+            status: 403,
+            body: {
+              error: 'Required Manager permission is not granted.',
+              code: 'PERMISSION_REQUIRED',
+              details: { missingPermissions: [opts.requiredPermission] },
+            },
+          };
+        }
+      }
+
+      actorScope = {
+        ...reqActorScope,
+        teamId,
+        userId: req.user!.id,
+        membershipId: actorMembershipId,
+        role: (actorRole === 'OWNER' || actorRole === 'MANAGER' || actorRole === 'STAFF') ? actorRole : reqActorScope.role,
+        membershipStatus: String(actorDb.membershipStatus || reqActorScope.membershipStatus || '').toUpperCase(),
+        assignedBranch: actorDb.assignedBranch ?? null,
+        authorizedBranches: actorBranches,
+        isOrgWide: Boolean(actorDb.isOrgWide),
+      };
+      targetScope = await getScopeFromDb(db, teamId, targetUserId);
+    } catch {
+      return { ok: false, status: 503, body: { error: 'Database unavailable while verifying workplace authorization.', code: 'DB_UNAVAILABLE' } };
+    }
+  } else {
+    targetScope = await deps.getMemberWorkplaceScope(teamId, targetUserId);
+  }
+
+  if (targetScope.dbUnavailable) {
+    return { ok: false, status: 503, body: { error: 'Database unavailable while verifying workplace authorization.', code: 'DB_UNAVAILABLE' } };
+  }
+  if (!targetScope.exists || String(targetScope.membershipStatus || '').toUpperCase() !== 'ACTIVE') {
+    return { ok: false, status: 404, body: { error: `${resourceLabel} not found.` } };
+  }
+
+  // PD-3.0-013 rule 9: Owner org-wide authority remains subject to existing org membership/permission architecture.
+  if (actorScope.role === 'OWNER' && actorScope.isOrgWide) return { ok: true };
+
+  const complete = computeCompleteTargetWorkplaceSet(targetScope.assignedBranch, targetScope.authorizedBranches);
+  if (!complete.ok) {
+    // Rule 4: if complete relevant workplace scope cannot be established reliably, approval is Owner-only.
+    return {
+      ok: false,
+      status: 403,
+      body: { error: `Complete workplace scope for this ${resourceLabel} cannot be verified. Owner review is required.`, code: 'WORKPLACE_SCOPE_UNVERIFIABLE', details: { reason: complete.reason } },
+    };
+  }
+
+  const relevantBranches = new Set<string>(complete.branches);
+  if (opts?.relevantPeriod) {
+    if (db) {
+      try {
+        const affected = await getAffectedShiftBranchesInPeriod(db, teamId, targetUserId, opts.relevantPeriod);
+        if (!affected.ok) {
+          return {
+            ok: false,
+            status: 403,
+            body: { error: `Complete workplace scope for this ${resourceLabel} cannot be verified. Owner review is required.`, code: 'WORKPLACE_SCOPE_UNVERIFIABLE', details: { reason: affected.reason } },
+          };
+        }
+        for (const b of affected.branches) relevantBranches.add(b);
+      } catch {
+        return { ok: false, status: 503, body: { error: 'Database unavailable while verifying workplace authorization.', code: 'DB_UNAVAILABLE' } };
+      }
+    } else if (deps.isInMemoryFallbackAllowed()) {
+      // Dev/test in-memory fallback only: check in-memory shifts for affected period.
+      const start = String(opts.relevantPeriod.start || '').slice(0, 10);
+      const end = opts.relevantPeriod.end ? String(opts.relevantPeriod.end).slice(0, 10) : null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || (end && !/^\d{4}-\d{2}-\d{2}$/.test(end))) {
+        return {
+          ok: false,
+          status: 403,
+          body: { error: `Complete workplace scope for this ${resourceLabel} cannot be verified. Owner review is required.`, code: 'WORKPLACE_SCOPE_UNVERIFIABLE', details: { reason: 'INVALID_RELEVANT_PERIOD' } },
+        };
+      }
+      const shifts = deps.inMemoryShiftsByTeam.get(teamId) || [];
+      for (const s of shifts) {
+        if (String(s.assignedUserId || s.assigned_user_id || '') !== String(targetUserId)) continue;
+        const sStart = String(s.startTime || s.start_time || '').slice(0, 10);
+        const sEnd = String(s.endTime || s.end_time || '').slice(0, 10);
+        if (!sStart || !sEnd) {
+          return { ok: false, status: 403, body: { error: `Complete workplace scope for this ${resourceLabel} cannot be verified. Owner review is required.`, code: 'WORKPLACE_SCOPE_UNVERIFIABLE', details: { reason: 'AFFECTED_SHIFT_TIME_UNVERIFIABLE' } } };
+        }
+        const overlaps = sStart <= (end || '9999-12-31') && sEnd >= start;
+        if (!overlaps) continue;
+        const b = normalizeBranchValue(s.branch);
+        if (!b) {
+          return { ok: false, status: 403, body: { error: `Complete workplace scope for this ${resourceLabel} cannot be verified. Owner review is required.`, code: 'WORKPLACE_SCOPE_UNVERIFIABLE', details: { reason: 'AFFECTED_SHIFT_WORKPLACE_UNVERIFIABLE' } } };
+        }
+        relevantBranches.add(b);
+      }
+    } else {
+      // No tx/db and no in-memory fallback: cannot reliably verify affected shifts. Fail closed.
+      if (!(actorScope.role === 'OWNER' && actorScope.isOrgWide)) {
+        return {
+          ok: false,
+          status: 403,
+          body: { error: `Complete workplace scope for this ${resourceLabel} cannot be verified. Owner review is required.`, code: 'WORKPLACE_SCOPE_UNVERIFIABLE', details: { reason: 'NO_DB_FOR_PERIOD_SCOPE' } },
+        };
+      }
+    }
+  }
+
+  if (actorScope.isOrgWide) return { ok: true };
+
+  // PD-3.0-013 rule 2/3: Manager must have authority over EVERY relevant workplace.
+  for (const branch of relevantBranches) {
+    if (!canAccessBranch(actorScope, branch)) {
+      return {
+        ok: false,
+        status: 403,
+        body: { error: `You do not have workplace access to every relevant workplace for this ${resourceLabel}.`, code: 'WORKPLACE_FORBIDDEN' },
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 async function resolveDbMemberInfo(
@@ -780,12 +1147,14 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
   const {
     authenticate,
     enforceTenantIsolation,
+    requireRole,
     requireActiveWorkspace,
     primaryPool,
     getDbClientForRead,
     isInMemoryFallbackAllowed,
     markUserWrite,
   } = deps;
+  const requireOrgAccess = deps.requireOrgAccess || (() => (_req: Request, _res: Response, next: any) => next());
 
   // -----------------------------------------------------------------
   // 1. APPROVED AVAILABILITY READ (Role-Scoped: STAFF sees own only; MANAGER/OWNER sees org)
@@ -794,6 +1163,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/availability',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const memberInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
@@ -1038,6 +1408,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/availability/me',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       await handleSaveUserAvailability(req, res, req.params.teamId);
     }
@@ -1050,6 +1421,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/availability-requests',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const memberInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
@@ -1155,6 +1527,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/availability-requests',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const memberInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
@@ -1336,6 +1709,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/availability-requests/:requestId/withdraw',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const { teamId, requestId } = req.params;
       let existing: any = null;
@@ -1401,6 +1775,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/availability-requests/:requestId/review',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER'], requiredPermissions: ['REQ.AVAILABILITY.REVIEW'] }),
     requireActiveWorkspace,
     async (req: Request, res: Response): Promise<void> => {
       const { teamId, requestId } = req.params;
@@ -1412,12 +1787,6 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       }
 
       const reviewerInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
-      if (!reviewerInfo.exists || (reviewerInfo.role !== 'OWNER' && reviewerInfo.role !== 'MANAGER')) {
-        res.status(403).json({
-          error: 'Only organization Owners or Managers can review availability requests.',
-        });
-        return;
-      }
 
       const commentText = typeof managerComment === 'string' ? managerComment.trim() : '';
       const promptText =
@@ -1458,6 +1827,29 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
           if (!clientRes) return;
           dbHandled = true;
           targetRequest = clientRes;
+
+          const targetAccess = await ensureActorCanManageTargetMember(
+            req,
+            teamId,
+            String(clientRes.user_id),
+            deps,
+            'availability request',
+            {
+              db: trx as any,
+              requiredPermission: 'REQ.AVAILABILITY.REVIEW',
+              relevantPeriod: {
+                start: String(clientRes.effective_from ?? '').slice(0, 10),
+                end: clientRes.effective_to ? String(clientRes.effective_to).slice(0, 10) : null,
+              },
+            }
+          );
+          if (!targetAccess.ok) {
+            throw Object.assign(new Error(targetAccess.body.error), {
+              httpStatus: targetAccess.status,
+              code: targetAccess.body.code,
+              ...(targetAccess.body.details ? { details: targetAccess.body.details } : {}),
+            });
+          }
 
           if (clientRes.user_id === req.user!.id) {
             throw Object.assign(new Error('Employees and managers cannot approve their own availability request.'), {
@@ -1577,7 +1969,11 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
         await markUserWrite(req.user!.id);
       } catch (err: any) {
         if (err?.httpStatus) {
-          res.status(err.httpStatus).json({ error: err.message });
+          res.status(err.httpStatus).json({
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.details ? { details: err.details } : {}),
+          });
           return;
         }
         if (err?.code) {
@@ -1595,6 +1991,23 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       if (!dbHandled) {
         if (!memReq) {
           res.status(404).json({ error: 'Availability change request not found.' });
+          return;
+        }
+        const targetAccess = await ensureActorCanManageTargetMember(
+          req,
+          teamId,
+          String(memReq.userId),
+          deps,
+          'availability request',
+          {
+            relevantPeriod: {
+              start: (memReq.effectiveFrom || memReq.effective_from || '') as any,
+              end: ((memReq.effectiveTo || memReq.effective_to) ?? null) as any,
+            },
+          }
+        );
+        if (!targetAccess.ok) {
+          res.status(targetAccess.status).json(targetAccess.body);
           return;
         }
         if (memReq.userId === req.user!.id) {
@@ -1752,6 +2165,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/time-off',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const memberInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
@@ -1840,6 +2254,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/time-off',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const memberInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
@@ -2082,6 +2497,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/time-off/:requestId/withdraw',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const { teamId, requestId } = req.params;
       let existing: any = null;
@@ -2149,6 +2565,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/time-off/:requestId/request-cancellation',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const { teamId, requestId } = req.params;
       const reasonText = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
@@ -2241,6 +2658,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/time-off/:requestId/review',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER'], requiredPermissions: ['REQ.TIMEOFF.REVIEW'] }),
     requireActiveWorkspace,
     async (req: Request, res: Response): Promise<void> => {
       const { teamId, requestId } = req.params;
@@ -2256,12 +2674,6 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       }
 
       const reviewerInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
-      if (!reviewerInfo.exists || (reviewerInfo.role !== 'OWNER' && reviewerInfo.role !== 'MANAGER')) {
-        res.status(403).json({
-          error: 'Only organization Owners or Managers can review time-off requests.',
-        });
-        return;
-      }
 
       const commentText = typeof managerComment === 'string' ? managerComment.trim() : '';
       const promptText =
@@ -2306,6 +2718,29 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
           if (!row) return;
           dbHandled = true;
           targetRequest = row;
+
+          const targetAccess = await ensureActorCanManageTargetMember(
+            req,
+            teamId,
+            String(row.user_id),
+            deps,
+            'time-off request',
+            {
+              db: trx as any,
+              requiredPermission: 'REQ.TIMEOFF.REVIEW',
+              relevantPeriod: {
+                start: row.start_date as any,
+                end: (row.end_date ?? null) as any,
+              },
+            }
+          );
+          if (!targetAccess.ok) {
+            throw Object.assign(new Error(targetAccess.body.error), {
+              httpStatus: targetAccess.status,
+              code: targetAccess.body.code,
+              ...(targetAccess.body.details ? { details: targetAccess.body.details } : {}),
+            });
+          }
 
           if (row.user_id === req.user!.id) {
             throw Object.assign(new Error('Employees and managers cannot approve their own time-off request.'), {
@@ -2369,7 +2804,11 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
         await markUserWrite(req.user!.id);
       } catch (err: any) {
         if (err?.httpStatus) {
-          res.status(err.httpStatus).json({ error: err.message });
+          res.status(err.httpStatus).json({
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.details ? { details: err.details } : {}),
+          });
           return;
         }
         if (err?.code) {
@@ -2386,6 +2825,23 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       if (!dbHandled) {
         if (!memReq) {
           res.status(404).json({ error: 'Time-off request not found.' });
+          return;
+        }
+        const targetAccess = await ensureActorCanManageTargetMember(
+          req,
+          teamId,
+          String(memReq.userId),
+          deps,
+          'time-off request',
+          {
+            relevantPeriod: {
+              start: (memReq.startDate || memReq.start_date || '') as any,
+              end: ((memReq.endDate || memReq.end_date) ?? null) as any,
+            },
+          }
+        );
+        if (!targetAccess.ok) {
+          res.status(targetAccess.status).json(targetAccess.body);
           return;
         }
         if (memReq.userId === req.user!.id) {
@@ -2545,6 +3001,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/absences',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const memberInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
@@ -2621,6 +3078,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/absences',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess(),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
       const memberInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
@@ -2815,6 +3273,7 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
     '/api/teams/:teamId/absences/:reportId/manage',
     authenticate,
     enforceTenantIsolation,
+    requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER'], requiredPermissions: ['ATTENDANCE.MANAGE'] }),
     requireActiveWorkspace,
     async (req: Request, res: Response): Promise<void> => {
       const { teamId, reportId } = req.params;
@@ -2825,60 +3284,173 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
         return;
       }
 
-      const reviewerInfo = await resolveDbMemberInfo(teamId, req.user!.id, req.user, deps);
-      if (!reviewerInfo.exists || (reviewerInfo.role !== 'OWNER' && reviewerInfo.role !== 'MANAGER')) {
-        res.status(403).json({
-          error: 'Only organization Owners or Managers can manage absence reports.',
-        });
-        return;
-      }
-
       const notesText = typeof managerNotes === 'string' ? managerNotes.trim() : null;
-      let existing: any = null;
-      try {
-        const dbRes = await withTenantPgClient(
-          teamId,
-          (client) =>
-            client.query(
-              `SELECT id, user_id as "userId", shift_id as "shiftId", absence_date::text as "absenceDate",
-                      status, flagged_for_coverage as "flaggedForCoverage"
-               FROM absence_reports WHERE id = $1 AND team_id = $2 LIMIT 1`,
-              [reportId, teamId]
-            ),
-          await getDbClientForRead(req.user!.id)
-        );
-        existing = dbRes.rows[0] || null;
-      } catch { }
-      const list = deps.inMemoryAbsenceReportsByTeam.get(teamId) || [];
-      const memItem = list.find((r) => r.id === reportId);
-      if (!existing) existing = memItem;
-      if (!existing) {
-        res.status(404).json({ error: 'Absence report not found.' });
+      const actorScope = getActorWorkplaceScope(req);
+      if (!actorScope) {
+        res.status(403).json({ error: 'Organisation authorization scope is missing.', code: 'MEMBERSHIP_NOT_FOUND' });
         return;
       }
 
-      const nextStatus =
-        cleanAction === 'RESOLVE'
-          ? 'RESOLVED'
-          : cleanAction === 'ACKNOWLEDGE' && existing.status === 'REPORTED'
-            ? 'ACKNOWLEDGED'
-            : existing.status;
-      const flagCoverage =
-        cleanAction === 'FLAG_COVERAGE' ? true : Boolean(existing.flaggedForCoverage);
+      let dbAuthoritative = false;
+      let updatedRecord: any = null;
+      let updatedForNotification: { userId: string; absenceDate: string; status: string; flaggedForCoverage: boolean } | null = null;
 
       try {
-        await withTenantPgClient(teamId, (client) =>
-          client.query(
+        await withTenantPgClient(teamId, async (client) => {
+          const reportRes = await client.query(
+            `SELECT id, team_id as "teamId", user_id as "userId", membership_id as "membershipId",
+                    shift_id as "shiftId", absence_date::text as "absenceDate", status,
+                    flagged_for_coverage as "flaggedForCoverage", acknowledged_by as "acknowledgedBy",
+                    acknowledged_at as "acknowledgedAt", resolved_by as "resolvedBy", resolved_at as "resolvedAt",
+                    manager_notes as "managerNotes"
+             FROM absence_reports
+             WHERE id = $1 AND team_id = $2
+             FOR UPDATE`,
+            [reportId, teamId]
+          );
+          const report = reportRes?.rows?.[0] || null;
+          if (!report) {
+            throw Object.assign(new Error('Absence report not found.'), { httpStatus: 404 });
+          }
+          dbAuthoritative = true;
+
+          const targetUserId = String(report.userId || '');
+          if (!targetUserId) {
+            throw Object.assign(new Error('Absence report not found.'), { httpStatus: 404 });
+          }
+
+          const targetMemRes = await client.query(
+            `SELECT id, user_id, team_id, role, membership_status, assigned_branch, authorized_branches
+             FROM team_memberships
+             WHERE team_id = $1 AND user_id = $2
+             FOR UPDATE`,
+            [teamId, targetUserId]
+          );
+          const targetMem = targetMemRes?.rows?.[0] || null;
+          if (!targetMem || String(targetMem.membership_status || '').toUpperCase() !== 'ACTIVE') {
+            throw Object.assign(new Error('Absence report not found.'), { httpStatus: 404 });
+          }
+
+          const actorMemRes = await client.query(
+            `SELECT id, user_id, team_id, role, membership_status, assigned_branch, authorized_branches, manager_permissions_configured
+             FROM team_memberships
+             WHERE team_id = $1 AND user_id = $2
+             FOR UPDATE`,
+            [teamId, req.user!.id]
+          );
+          const actorMem = actorMemRes?.rows?.[0] || null;
+          if (!actorMem || String(actorMem.membership_status || '').toUpperCase() !== 'ACTIVE') {
+            throw Object.assign(new Error('Active organisation membership required.'), { httpStatus: 403, code: 'MEMBERSHIP_NOT_FOUND' });
+          }
+          const actorRole = String(actorMem.role || '').toUpperCase();
+          const actorAssigned = typeof actorMem.assigned_branch === 'string' ? actorMem.assigned_branch.trim() : '';
+          const actorAuthorized = Array.isArray(actorMem.authorized_branches)
+            ? actorMem.authorized_branches.map((b: any) => String(b || '').trim()).filter(Boolean)
+            : [];
+          const actorBranches = Array.from(new Set([...(actorAssigned ? [actorAssigned] : []), ...actorAuthorized]));
+          const actorIsOrgWideOwner = actorRole === 'OWNER' && actorBranches.length === 0;
+          const actorManagerPermissionsConfigured = actorMem.manager_permissions_configured === true;
+          const txActorScope: WorkplaceScope = {
+            teamId,
+            userId: String(actorMem.user_id),
+            membershipId: actorMem.id ? String(actorMem.id) : undefined,
+            role: (actorRole === 'OWNER' || actorRole === 'MANAGER' || actorRole === 'STAFF') ? actorRole : 'STAFF',
+            membershipStatus: String(actorMem.membership_status || '').toUpperCase(),
+            assignedBranch: actorMem.assigned_branch ?? null,
+            authorizedBranches: actorBranches,
+            isOrgWide: actorIsOrgWideOwner,
+            managerPermissionsConfigured: actorRole === 'MANAGER' ? actorManagerPermissionsConfigured : false,
+            permissions: [],
+          };
+
+          // Transactional permission revalidation (PD-3.0-012 / Step 1 hardening).
+          // Do not trust middleware/JWT as final decision; revalidate manager permission in same tx.
+          if (actorRole === 'MANAGER') {
+            if (!actorManagerPermissionsConfigured) {
+              throw Object.assign(new Error('Manager permissions must be configured by an Owner before protected Manager operations are allowed.'), {
+                httpStatus: 403,
+                code: 'MANAGER_NOT_CONFIGURED',
+              });
+            }
+            const permRes = await client.query(
+              `SELECT 1
+               FROM membership_permission_grants
+               WHERE team_id = $1 AND membership_id = $2 AND permission_id = $3
+               LIMIT 1`,
+              [teamId, actorMem.id, 'ATTENDANCE.MANAGE']
+            );
+            if ((permRes.rowCount ?? 0) < 1) {
+              throw Object.assign(new Error('Required Manager permission is not granted.'), {
+                httpStatus: 403,
+                code: 'PERMISSION_REQUIRED',
+                details: { missingPermissions: ['ATTENDANCE.MANAGE'] },
+              });
+            }
+          }
+
+          // PD-3.0-013 absence rule: linked shift => authorize by actual shifts.branch.
+          if (report.shiftId) {
+            const shiftRes = await client.query(
+              `SELECT id, team_id, branch
+               FROM shifts
+               WHERE id = $1
+               FOR UPDATE`,
+              [report.shiftId]
+            );
+            const shift = shiftRes?.rows?.[0] || null;
+            if (!shift || String(shift.team_id) !== String(teamId)) {
+              throw Object.assign(new Error('Absence report not found.'), { httpStatus: 404 });
+            }
+            const shiftBranch = typeof shift.branch === 'string' ? shift.branch.trim() : '';
+            if (!shiftBranch) {
+              throw Object.assign(new Error('Workplace scope is missing or unverifiable for this absence report.'), {
+                httpStatus: 403,
+                code: 'WORKPLACE_SCOPE_UNVERIFIABLE',
+              });
+            }
+
+            if (!actorIsOrgWideOwner) {
+              if (!canAccessBranch(txActorScope, shiftBranch)) {
+                throw Object.assign(new Error('You do not have workplace access to this absence report.'), {
+                  httpStatus: 403,
+                  code: 'WORKPLACE_FORBIDDEN',
+                });
+              }
+            }
+          } else {
+            // No shift_id: branch-scoped managers cannot manage. Org-wide Owner permitted.
+            if (!actorIsOrgWideOwner) {
+              throw Object.assign(new Error('Branch-scoped managers cannot manage absence reports without a linked shift workplace.'), {
+                httpStatus: 403,
+                code: 'WORKPLACE_SCOPE_UNVERIFIABLE',
+              });
+            }
+          }
+
+          const nextStatus =
+            cleanAction === 'RESOLVE'
+              ? 'RESOLVED'
+              : cleanAction === 'ACKNOWLEDGE' && report.status === 'REPORTED'
+                ? 'ACKNOWLEDGED'
+                : report.status;
+          const flagCoverage = cleanAction === 'FLAG_COVERAGE' ? true : Boolean(report.flaggedForCoverage);
+
+          const updateRes = await client.query(
             `UPDATE absence_reports
              SET status = $1,
                  flagged_for_coverage = $2,
-                 acknowledged_by = CASE WHEN $3::boolean THEN COALESCE(acknowledged_by, $4::uuid) ELSE acknowledged_by END,
+                 acknowledged_by = CASE WHEN $3::boolean THEN COALESCE(acknowledged_by, $4::text) ELSE acknowledged_by END,
                  acknowledged_at = CASE WHEN $3::boolean THEN COALESCE(acknowledged_at, NOW()) ELSE acknowledged_at END,
-                 resolved_by = CASE WHEN $5::boolean THEN $4::uuid ELSE resolved_by END,
+                 resolved_by = CASE WHEN $5::boolean THEN $4::text ELSE resolved_by END,
                  resolved_at = CASE WHEN $5::boolean THEN NOW() ELSE resolved_at END,
                  manager_notes = COALESCE($6, manager_notes),
                  updated_at = NOW()
-             WHERE id = $7 AND team_id = $8`,
+             WHERE id = $7 AND team_id = $8
+             RETURNING id, team_id as "teamId", user_id as "userId", shift_id as "shiftId",
+                       absence_date::text as "absenceDate", status, flagged_for_coverage as "flaggedForCoverage",
+                       acknowledged_by as "acknowledgedBy", acknowledged_at as "acknowledgedAt",
+                       resolved_by as "resolvedBy", resolved_at as "resolvedAt", manager_notes as "managerNotes",
+                       updated_at as "updatedAt"`,
             [
               nextStatus,
               flagCoverage,
@@ -2889,97 +3461,223 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
               reportId,
               teamId,
             ]
-          )
-        );
+          );
+          const updatedRow = updateRes?.rows?.[0] || null;
+          if (!updatedRow) {
+            throw Object.assign(new Error('Absence report update failed.'), { httpStatus: 409, code: 'ABSENCE_UPDATE_FAILED' });
+          }
+
+          // Keep shift coverage flags consistent with existing behavior in same tx where possible.
+          if (report.shiftId && cleanAction === 'FLAG_COVERAGE') {
+            const shiftUpdate = await client.query(
+              `UPDATE shifts
+               SET conflict_flag = TRUE,
+                   conflict_reason = COALESCE(conflict_reason, $1),
+                   needs_coverage = TRUE,
+                   updated_at = NOW()
+               WHERE id = $2 AND team_id = $3
+               RETURNING id`,
+              ['Flagged for shift coverage due to reported absence', report.shiftId, teamId]
+            );
+            if ((shiftUpdate.rowCount ?? 0) < 1) {
+              throw Object.assign(new Error('Linked shift update failed.'), { httpStatus: 409, code: 'SHIFT_SIDE_EFFECT_FAILED' });
+            }
+          } else if (report.shiftId && cleanAction === 'RESOLVE') {
+            const shiftUpdate = await client.query(
+              `UPDATE shifts
+               SET needs_coverage = FALSE, conflict_flag = FALSE, conflict_reason = NULL, updated_at = NOW()
+               WHERE id = $1 AND team_id = $2
+               RETURNING id`,
+              [report.shiftId, teamId]
+            );
+            if ((shiftUpdate.rowCount ?? 0) < 1) {
+              throw Object.assign(new Error('Linked shift update failed.'), { httpStatus: 409, code: 'SHIFT_SIDE_EFFECT_FAILED' });
+            }
+          }
+
+          updatedRecord = updatedRow;
+          updatedForNotification = {
+            userId: String(updatedRow.userId),
+            absenceDate: String(updatedRow.absenceDate),
+            status: String(updatedRow.status),
+            flaggedForCoverage: Boolean(updatedRow.flaggedForCoverage),
+          };
+        });
+
         await markUserWrite(req.user!.id);
-      } catch {
-        if (!isInMemoryFallbackAllowed()) {
-          res.status(503).json({ error: 'Database unavailable.' });
+      } catch (err: any) {
+        if (err?.httpStatus) {
+          res.status(err.httpStatus).json({
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.details ? { details: err.details } : {}),
+          });
           return;
+        }
+        if (dbAuthoritative) {
+          res.status(503).json({ error: 'Database unavailable.', code: 'DB_UNAVAILABLE' });
+          return;
+        }
+        if (!isInMemoryFallbackAllowed()) {
+          res.status(503).json({ error: 'Database unavailable.', code: 'DB_UNAVAILABLE' });
+          return;
+        }
+        // Fallback only when DB was unavailable before any authoritative DB lookup result.
+      }
+
+      if (!updatedRecord) {
+        // In-memory fallback path (dev/test only) - no DB authoritative result obtained.
+        const list = deps.inMemoryAbsenceReportsByTeam.get(teamId) || [];
+        const memItem = list.find((r) => r.id === reportId);
+        if (!memItem) {
+          res.status(404).json({ error: 'Absence report not found.' });
+          return;
+        }
+
+        const targetUserId = String(memItem.userId || memItem.user_id || '');
+        if (!targetUserId) {
+          res.status(404).json({ error: 'Absence report not found.' });
+          return;
+        }
+
+        const targetScope = await deps.getMemberWorkplaceScope(teamId, targetUserId);
+        if (targetScope.dbUnavailable) {
+          res.status(503).json({ error: 'Database unavailable.', code: 'DB_UNAVAILABLE' });
+          return;
+        }
+        if (!targetScope.exists || String(targetScope.membershipStatus || '').toUpperCase() !== 'ACTIVE') {
+          res.status(404).json({ error: 'Absence report not found.' });
+          return;
+        }
+
+        const shiftId = memItem.shiftId || memItem.shift_id || null;
+        if (shiftId) {
+          const memShifts = deps.inMemoryShiftsByTeam.get(teamId) || [];
+          const shift = memShifts.find((s: any) => String(s.id) === String(shiftId));
+          const shiftBranch = typeof shift?.branch === 'string' ? shift.branch.trim() : '';
+          if (!shift || !shiftBranch) {
+            res.status(403).json({ error: 'Workplace scope is missing or unverifiable for this absence report.', code: 'WORKPLACE_SCOPE_UNVERIFIABLE' });
+            return;
+          }
+          if (!(actorScope.role === 'OWNER' && actorScope.isOrgWide) && !canAccessBranch(actorScope, shiftBranch)) {
+            res.status(403).json({ error: 'You do not have workplace access to this absence report.', code: 'WORKPLACE_FORBIDDEN' });
+            return;
+          }
+        } else {
+          if (!(actorScope.role === 'OWNER' && actorScope.isOrgWide)) {
+            res.status(403).json({ error: 'Branch-scoped managers cannot manage absence reports without a linked shift workplace.', code: 'WORKPLACE_SCOPE_UNVERIFIABLE' });
+            return;
+          }
+        }
+
+        const nextStatus =
+          cleanAction === 'RESOLVE'
+            ? 'RESOLVED'
+            : cleanAction === 'ACKNOWLEDGE' && memItem.status === 'REPORTED'
+              ? 'ACKNOWLEDGED'
+              : memItem.status;
+        const flagCoverage = cleanAction === 'FLAG_COVERAGE' ? true : Boolean(memItem.flaggedForCoverage);
+        const nowIso = new Date().toISOString();
+        const updated = {
+          ...memItem,
+          status: nextStatus,
+          flaggedForCoverage: flagCoverage,
+          acknowledgedBy: memItem.acknowledgedBy || req.user!.id,
+          acknowledgedAt: memItem.acknowledgedAt || nowIso,
+          ...(cleanAction === 'RESOLVE' ? { resolvedBy: req.user!.id, resolvedAt: nowIso } : {}),
+          ...(notesText ? { managerNotes: notesText } : {}),
+          updatedAt: nowIso,
+        };
+        deps.inMemoryAbsenceReportsByTeam.set(teamId, list.map((r) => (r.id === reportId ? updated : r)));
+
+        if (shiftId && cleanAction === 'FLAG_COVERAGE') {
+          await flagConflictingShifts(
+            teamId,
+            [{ id: shiftId, conflictReason: 'Flagged for shift coverage due to reported absence' }],
+            'Flagged for shift coverage',
+            true,
+            deps
+          );
+        } else if (shiftId && cleanAction === 'RESOLVE') {
+          const currentMemShifts = deps.inMemoryShiftsByTeam.get(teamId) || [];
+          deps.inMemoryShiftsByTeam.set(
+            teamId,
+            currentMemShifts.map((s) => (s.id === shiftId ? { ...s, needsCoverage: false, conflictFlag: false, conflictReason: null } : s))
+          );
+        }
+
+        updatedRecord = { id: reportId, status: nextStatus, flaggedForCoverage: flagCoverage };
+        updatedForNotification = {
+          userId: targetUserId,
+          absenceDate: String(memItem.absenceDate || ''),
+          status: nextStatus,
+          flaggedForCoverage: flagCoverage,
+        };
+      } else {
+        // Sync in-memory record if present (keeps dev/test behavior consistent)
+        const list = deps.inMemoryAbsenceReportsByTeam.get(teamId) || [];
+        const memItem = list.find((r) => r.id === reportId);
+        if (memItem) {
+          const nowIso = new Date().toISOString();
+          deps.inMemoryAbsenceReportsByTeam.set(
+            teamId,
+            list.map((r) => (r.id === reportId ? {
+              ...memItem,
+              status: updatedRecord.status,
+              flaggedForCoverage: updatedRecord.flaggedForCoverage,
+              acknowledgedBy: updatedRecord.acknowledgedBy || memItem.acknowledgedBy,
+              acknowledgedAt: updatedRecord.acknowledgedAt || memItem.acknowledgedAt,
+              resolvedBy: updatedRecord.resolvedBy || memItem.resolvedBy,
+              resolvedAt: updatedRecord.resolvedAt || memItem.resolvedAt,
+              managerNotes: updatedRecord.managerNotes ?? memItem.managerNotes,
+              updatedAt: updatedRecord.updatedAt || nowIso,
+            } : r))
+          );
         }
       }
 
-      if (existing.shiftId && cleanAction === 'FLAG_COVERAGE') {
-        await flagConflictingShifts(
-          teamId,
-          [{ id: existing.shiftId, conflictReason: 'Flagged for shift coverage due to reported absence' }],
-          'Flagged for shift coverage',
-          true,
-          deps
-        );
-      } else if (existing.shiftId && cleanAction === 'RESOLVE') {
-        const currentMemShifts = deps.inMemoryShiftsByTeam.get(teamId) || [];
-        deps.inMemoryShiftsByTeam.set(
-          teamId,
-          currentMemShifts.map((s) =>
-            s.id === existing.shiftId
-              ? { ...s, needsCoverage: false, conflictFlag: false, conflictReason: null }
-              : s
-          )
-        );
+      if (updatedForNotification) {
         try {
-          await withTenantPgClient(teamId, (client) =>
-            client.query(
-              `UPDATE shifts SET needs_coverage = FALSE, conflict_flag = FALSE, conflict_reason = NULL, updated_at = NOW()
-               WHERE id = $1 AND team_id = $2`,
-              [existing.shiftId, teamId]
-            )
+          await emitScopedNotification(
+            {
+              teamId,
+              actorId: req.user!.id,
+              type: 'ABSENCE_REPORT_UPDATED',
+              visibility: 'MANAGERS_AND_TARGET',
+              targetUserId: updatedForNotification.userId,
+              idempotencyKey: `absence_manage_${reportId}_${cleanAction}`,
+              details: {
+                reportId,
+                action: cleanAction,
+                status: updatedForNotification.status,
+                managerNotes: notesText || undefined,
+                message:
+                  cleanAction === 'RESOLVE'
+                    ? `Absence report for ${updatedForNotification.absenceDate} resolved`
+                    : cleanAction === 'FLAG_COVERAGE'
+                      ? `Absence for ${updatedForNotification.absenceDate} flagged for coverage`
+                      : `Absence report for ${updatedForNotification.absenceDate} acknowledged`,
+              },
+              pushEventType: 'REQUEST_DECISION',
+              pushTitle: 'Absence Report Update',
+              pushBody:
+                cleanAction === 'RESOLVE'
+                  ? `Your absence report for ${updatedForNotification.absenceDate} was marked resolved.`
+                  : `Manager acknowledged your absence report for ${updatedForNotification.absenceDate}.`,
+            },
+            deps
           );
-        } catch { }
-      }
-
-      const nowIso = new Date().toISOString();
-      const updated = memItem
-        ? {
-            ...memItem,
-            status: nextStatus,
-            flaggedForCoverage: flagCoverage,
-            acknowledgedBy: memItem.acknowledgedBy || req.user!.id,
-            acknowledgedAt: memItem.acknowledgedAt || nowIso,
-            ...(cleanAction === 'RESOLVE' ? { resolvedBy: req.user!.id, resolvedAt: nowIso } : {}),
-            ...(notesText ? { managerNotes: notesText } : {}),
-            updatedAt: nowIso,
-          }
-        : { id: reportId, status: nextStatus, flaggedForCoverage: flagCoverage };
-
-      if (memItem) {
-        deps.inMemoryAbsenceReportsByTeam.set(
-          teamId,
-          list.map((r) => (r.id === reportId ? updated : r))
-        );
-      }
-
-      await emitScopedNotification(
-        {
-          teamId,
-          actorId: req.user!.id,
-          type: 'ABSENCE_REPORT_UPDATED',
-          visibility: 'MANAGERS_AND_TARGET',
-          targetUserId: existing.userId,
-          idempotencyKey: `absence_manage_${reportId}_${cleanAction}`,
-          details: {
+        } catch (notificationErr) {
+          console.error('[absence-manage] post-commit notification failed', {
+            teamId,
             reportId,
             action: cleanAction,
-            status: nextStatus,
-            managerNotes: notesText || undefined,
-            message:
-              cleanAction === 'RESOLVE'
-                ? `Absence report for ${existing.absenceDate} resolved`
-                : cleanAction === 'FLAG_COVERAGE'
-                  ? `Absence for ${existing.absenceDate} flagged for coverage`
-                  : `Absence report for ${existing.absenceDate} acknowledged`,
-          },
-          pushEventType: 'REQUEST_DECISION',
-          pushTitle: 'Absence Report Update',
-          pushBody:
-            cleanAction === 'RESOLVE'
-              ? `Your absence report for ${existing.absenceDate} was marked resolved.`
-              : `Manager acknowledged your absence report for ${existing.absenceDate}.`,
-        },
-        deps
-      );
+            error: notificationErr instanceof Error ? notificationErr.message : String(notificationErr),
+          });
+        }
+      }
 
-      res.json({ success: true, report: updated });
+      res.json({ success: true, report: updatedRecord });
     }
   );
 }

@@ -30,7 +30,7 @@ describe('Mobile Weekly Schedule Builder Workflows & Review Engine', () => {
     const inv = await request(app)
       .post(`/api/teams/${teamId}/invites`)
       .set('Authorization', `Bearer ${ownerToken}`)
-      .send({ email: `sb-staff-${ts}@example.com`, role: 'STAFF', fullName: 'Sarah Johnson' });
+      .send({ email: `sb-staff-${ts}@example.com`, role: 'STAFF', fullName: 'Sarah Johnson', assignedBranch: 'Main', authorizedBranches: ['Main'] });
     expect(inv.status).toBe(201);
 
     const staffRes = await request(app).post('/api/auth/signup').send({
@@ -39,6 +39,7 @@ describe('Mobile Weekly Schedule Builder Workflows & Review Engine', () => {
       name: 'Sarah Johnson',
       accountType: 'WORKER',
       inviteCode: inv.body.inviteCode,
+      inviteToken: inv.body.rawToken,
     });
     expect(staffRes.status).toBe(201);
     const staffId = staffRes.body.user.id as string;
@@ -78,6 +79,7 @@ describe('Mobile Weekly Schedule Builder Workflows & Review Engine', () => {
         .send({
           roleRequired: 'Sales Assistant',
           department: 'Floor',
+          branch: 'Main',
           startTime: '2026-12-07T07:00:00Z',
           endTime: '2026-12-07T15:00:00Z',
           assignedUserId: staffId,
@@ -91,6 +93,7 @@ describe('Mobile Weekly Schedule Builder Workflows & Review Engine', () => {
         .send({
           roleRequired: 'Cashier',
           department: 'Floor',
+          branch: 'Main',
           startTime: '2026-12-08T15:00:00Z',
           endTime: '2026-12-08T23:00:00Z',
           assignedUserId: staffId,

@@ -27,7 +27,7 @@ async function setupOrg(suffix: string) {
     const inv = await request(app)
       .post(`/api/teams/${teamId}/invites`)
       .set('Authorization', `Bearer ${ownerToken}`)
-      .send({ email, role: 'STAFF', fullName: `Emp ${label} ${suffix}` });
+      .send({ email, role: 'STAFF', fullName: `Emp ${label} ${suffix}`, assignedBranch: 'Main', authorizedBranches: ['Main'] });
     expect(inv.status).toBe(201);
     const empRes = await request(app).post('/api/auth/signup').send({
       email,
@@ -35,6 +35,7 @@ async function setupOrg(suffix: string) {
       name: `Emp ${label} ${suffix}`,
       accountType: 'WORKER',
       inviteCode: inv.body.inviteCode,
+      inviteToken: inv.body.rawToken,
     });
     expect(empRes.status).toBe(201);
     return { id: empRes.body.user.id as string, token: empRes.body.accessToken as string, email };
@@ -83,7 +84,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Cashier', department: 'Ops', startTime: start, endTime: end, status: 'OPEN' });
+      .send({ roleRequired: 'Cashier', department: 'Ops', branch: 'Main', startTime: start, endTime: end, status: 'OPEN' });
     expect(create.status).toBe(201);
     const shiftId = create.body.shift.id;
 
@@ -122,7 +123,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Runner', department: 'Ops', startTime: start, endTime: end, status: 'OPEN' });
+      .send({ roleRequired: 'Runner', department: 'Ops', branch: 'Main', startTime: start, endTime: end, status: 'OPEN' });
     expect(create.status).toBe(201);
     const shiftId = create.body.shift.id;
 
@@ -158,7 +159,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Host', department: 'Ops', startTime: '2026-12-16T09:00:00.000Z', endTime: '2026-12-16T17:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Host', department: 'Ops', branch: 'Main', startTime: '2026-12-16T09:00:00.000Z', endTime: '2026-12-16T17:00:00.000Z', status: 'OPEN' });
     const shiftId = create.body.shift.id;
 
     const first = await request(app).post(`/api/me/shifts/${shiftId}/claim`).set('Authorization', `Bearer ${emp1.token}`).send({ teamId: env.teamId });
@@ -185,7 +186,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${b.teamId}/shifts`)
       .set('Authorization', `Bearer ${b.ownerToken}`)
-      .send({ roleRequired: 'Barista', department: 'Ops', startTime: '2026-12-17T09:00:00.000Z', endTime: '2026-12-17T17:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Barista', department: 'Ops', branch: 'Main', startTime: '2026-12-17T09:00:00.000Z', endTime: '2026-12-17T17:00:00.000Z', status: 'OPEN' });
     expect(create.status).toBe(201);
     const shiftId = create.body.shift.id;
 
@@ -208,7 +209,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Cashier', department: 'Ops', startTime: '2026-12-18T09:00:00.000Z', endTime: '2026-12-18T17:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Cashier', department: 'Ops', branch: 'Main', startTime: '2026-12-18T09:00:00.000Z', endTime: '2026-12-18T17:00:00.000Z', status: 'OPEN' });
     const shiftId = create.body.shift.id;
 
     const leave = await request(app)
@@ -258,7 +259,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Cashier', department: 'Ops', startTime: '2026-12-14T09:00:00.000Z', endTime: '2026-12-14T17:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Cashier', department: 'Ops', branch: 'Main', startTime: '2026-12-14T09:00:00.000Z', endTime: '2026-12-14T17:00:00.000Z', status: 'OPEN' });
     expect(create.status).toBe(201);
     const shiftId = create.body.shift.id;
 
@@ -285,6 +286,7 @@ describe('Stage 2B shift claim reliability', () => {
       .send({
         roleRequired: 'Existing',
         department: 'Ops',
+        branch: 'Main',
         startTime: '2026-12-21T09:00:00.000Z',
         endTime: '2026-12-21T17:00:00.000Z',
         assignedUserId: emp.id,
@@ -296,7 +298,7 @@ describe('Stage 2B shift claim reliability', () => {
     const openShift = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Open', department: 'Ops', startTime: '2026-12-21T10:00:00.000Z', endTime: '2026-12-21T18:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Open', department: 'Ops', branch: 'Main', startTime: '2026-12-21T10:00:00.000Z', endTime: '2026-12-21T18:00:00.000Z', status: 'OPEN' });
     expect(openShift.status).toBe(201);
 
     const claim = await request(app)
@@ -326,6 +328,7 @@ describe('Stage 2B shift claim reliability', () => {
       .send({
         roleRequired: 'Early',
         department: 'Ops',
+        branch: 'Main',
         startTime: '2026-12-22T06:00:00.000Z',
         endTime: '2026-12-22T14:00:00.000Z',
         assignedUserId: emp.id,
@@ -337,7 +340,7 @@ describe('Stage 2B shift claim reliability', () => {
     const openShift = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Late', department: 'Ops', startTime: '2026-12-22T18:00:00.000Z', endTime: '2026-12-23T08:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Late', department: 'Ops', branch: 'Main', startTime: '2026-12-22T18:00:00.000Z', endTime: '2026-12-23T08:00:00.000Z', status: 'OPEN' });
     expect(openShift.status).toBe(201);
 
     const claim = await request(app)
@@ -359,7 +362,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Cashier', department: 'Ops', startTime: '2026-12-24T09:00:00.000Z', endTime: '2026-12-24T17:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Cashier', department: 'Ops', branch: 'Main', startTime: '2026-12-24T09:00:00.000Z', endTime: '2026-12-24T17:00:00.000Z', status: 'OPEN' });
     const shiftId = create.body.shift.id;
 
     const prevFallback = process.env.ALLOW_IN_MEMORY_FALLBACK;
@@ -399,7 +402,7 @@ describe('Stage 2B shift claim reliability', () => {
     const create = await request(app)
       .post(`/api/teams/${env.teamId}/shifts`)
       .set('Authorization', `Bearer ${env.ownerToken}`)
-      .send({ roleRequired: 'Cashier', department: 'Ops', startTime: '2026-12-25T09:00:00.000Z', endTime: '2026-12-25T17:00:00.000Z', status: 'OPEN' });
+      .send({ roleRequired: 'Cashier', department: 'Ops', branch: 'Main', startTime: '2026-12-25T09:00:00.000Z', endTime: '2026-12-25T17:00:00.000Z', status: 'OPEN' });
     const shiftId = create.body.shift.id;
 
     const prevFallback = process.env.ALLOW_IN_MEMORY_FALLBACK;

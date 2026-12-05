@@ -62,6 +62,11 @@ async function signupCompanyAndVerify(suffix: string, orgName: string, ownerName
   return ownerRes.body;
 }
 
+const resolveMig = (name: string) => {
+  const a = path.resolve(process.cwd(), 'src/db/migrations', name);
+  if (fs.existsSync(a)) return a;
+  return path.resolve(process.cwd(), 'server/src/db/migrations', name);
+};
 describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification', () => {
   beforeEach(() => {
     useScheduleStore.getState().clearForUnassignedWorker();
@@ -112,14 +117,16 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
       password: 'Password123!',
       name: 'John James',
       accountType: 'WORKER',
-      inviteCode,
+      inviteCode: inv1.body.inviteCode,
+      inviteToken: inv1.body.rawToken,
     });
     const john2Signup = await request(app).post('/api/auth/signup').send({
       email: john2Email,
       password: 'Password123!',
       name: 'John James',
       accountType: 'WORKER',
-      inviteCode,
+      inviteCode: inv2.body.inviteCode,
+      inviteToken: inv2.body.rawToken,
     });
     expect(john1Signup.status).toBe(201);
     expect(john2Signup.status).toBe(201);
@@ -132,14 +139,23 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
     try {
       // --- TEST 1: Distinct users.id, team_memberships.id, and Rota Employee IDs (plus concurrent creation) ---
       const concurrentEmails = [1, 2, 3].map((idx) => `conc.${idx}.${ts}@example.com`);
-      const concurrentSignups = await Promise.all(
+      const concurrentInvites = await Promise.all(
         concurrentEmails.map((em) =>
+          request(app)
+            .post(`/api/teams/${teamId}/invites`)
+            .set('Authorization', `Bearer ${ownerToken}`)
+            .send({ email: em, role: 'STAFF', fullName: 'John James' })
+        )
+      );
+      const concurrentSignups = await Promise.all(
+        concurrentEmails.map((em, idx) =>
           request(app).post('/api/auth/signup').send({
             email: em,
             password: 'Password123!',
             name: 'John James',
             accountType: 'WORKER',
-            inviteCode,
+            inviteCode: concurrentInvites[idx].body.inviteCode,
+            inviteToken: concurrentInvites[idx].body.rawToken,
           })
         )
       );
@@ -448,11 +464,11 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
       const inv1 = await request(app)
         .post(`/api/teams/${teamA}/invites`)
         .set('Authorization', `Bearer ${tokenA}`)
-        .send({ email: inv1Email, role: 'STAFF', fullName: 'John James', companyStaffId: 'STF-101' });
+        .send({ email: inv1Email, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'], fullName: 'John James', companyStaffId: 'STF-101' });
       const inv2 = await request(app)
         .post(`/api/teams/${teamA}/invites`)
         .set('Authorization', `Bearer ${tokenA}`)
-        .send({ email: inv2Email, role: 'STAFF', fullName: 'John James', companyStaffId: 'STF-102' });
+        .send({ email: inv2Email, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'], fullName: 'John James', companyStaffId: 'STF-102' });
       expect(inv1.status).toBe(201);
       expect(inv2.status).toBe(201);
 
@@ -463,7 +479,7 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
         .send({
           roleRequired: 'Cashier',
           department: 'Sales',
-          startTime: new Date('2026-08-01T08:00:00.000Z').toISOString(),
+          branch: 'Main', startTime: new Date('2026-08-01T08:00:00.000Z').toISOString(),
           endTime: new Date('2026-08-01T16:00:00.000Z').toISOString(),
           invitedEmail: inv1Email,
           assignedStaffName: 'John James',
@@ -475,7 +491,7 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
         .send({
           roleRequired: 'Cashier',
           department: 'Sales',
-          startTime: new Date('2026-08-02T08:00:00.000Z').toISOString(),
+          branch: 'Main', startTime: new Date('2026-08-02T08:00:00.000Z').toISOString(),
           endTime: new Date('2026-08-02T16:00:00.000Z').toISOString(),
           invitedEmail: inv2Email,
           assignedStaffName: 'John James',
@@ -488,18 +504,18 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
       const dupPendingLowerTrim = await request(app)
         .post(`/api/teams/${teamA}/invites`)
         .set('Authorization', `Bearer ${tokenA}`)
-        .send({ email: `other.${ts}@example.com`, role: 'STAFF', fullName: 'Another Staff', companyStaffId: '  stf-101  ' });
+        .send({ email: `other.${ts}@example.com`, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'], fullName: 'Another Staff', companyStaffId: '  stf-101  ' });
       expect(dupPendingLowerTrim.status).toBe(409);
 
       // Null / empty Company Staff IDs must be allowed multiple times in one org
       const nullStaff1 = await request(app)
         .post(`/api/teams/${teamA}/invites`)
         .set('Authorization', `Bearer ${tokenA}`)
-        .send({ email: `null1.${ts}@example.com`, role: 'STAFF', fullName: 'No ID 1', companyStaffId: '' });
+        .send({ email: `null1.${ts}@example.com`, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'], fullName: 'No ID 1', companyStaffId: '' });
       const nullStaff2 = await request(app)
         .post(`/api/teams/${teamA}/invites`)
         .set('Authorization', `Bearer ${tokenA}`)
-        .send({ email: `null2.${ts}@example.com`, role: 'STAFF', fullName: 'No ID 2', companyStaffId: '   ' });
+        .send({ email: `null2.${ts}@example.com`, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'], fullName: 'No ID 2', companyStaffId: '   ' });
       expect(nullStaff1.status).toBe(201);
       expect(nullStaff2.status).toBe(201);
 
@@ -511,7 +527,7 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
       const reuseStaff1 = await request(app)
         .post(`/api/teams/${teamA}/invites`)
         .set('Authorization', `Bearer ${tokenA}`)
-        .send({ email: inv1Email, role: 'STAFF', fullName: 'John James', companyStaffId: 'STF-101' });
+        .send({ email: inv1Email, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'], fullName: 'John James', companyStaffId: 'STF-101' });
       expect(reuseStaff1.status).toBe(201);
 
       // Same Company Staff ID ('STF-102') MUST be allowed in Org B
@@ -527,7 +543,8 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
         password: 'Password123!',
         name: 'John James',
         accountType: 'WORKER',
-        inviteCode: orgA.team.inviteCode,
+        inviteCode: inv2.body.inviteCode,
+        inviteToken: inv2.body.rawToken,
       });
       expect(reg2.status).toBe(201);
       joinedUserId = reg2.body.user.id;
@@ -554,7 +571,11 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
       const joinB = await request(app)
         .post('/api/teams/join')
         .set('Authorization', `Bearer ${reg2.body.accessToken}`)
-        .send({ inviteCode: orgB.team.inviteCode, name: 'John James' });
+        .send({
+          inviteCode: sameIdOtherOrg.body.inviteCode,
+          inviteToken: sameIdOtherOrg.body.rawToken,
+          name: 'John James',
+        });
       expect(joinB.status).toBe(200);
       expect(joinB.body.team.rotaEmployeeId).toMatch(/^ROT-\d{4,}$/);
       expect(joinB.body.team.companyStaffId).toBe('STF-102');
@@ -906,7 +927,7 @@ describe('Rota MVP Employee Identity, Duplicate Names & Employee Identification'
         );
 
         fs.copyFileSync(
-          path.resolve(process.cwd(), 'src/db/migrations/007_employee_identity_and_staff_ids.sql'),
+          resolveMig('007_employee_identity_and_staff_ids.sql'),
           path.join(tmpDir, '007_employee_identity_and_staff_ids.sql')
         );
 

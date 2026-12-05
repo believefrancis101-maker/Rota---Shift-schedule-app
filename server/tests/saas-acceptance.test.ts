@@ -180,7 +180,25 @@ describe('Multi-Tenant SaaS Acceptance Checks', () => {
   it('reverts failed online branch rename cleanly and never overwrites newer server branches on syncFromServer', async () => {
     const orgId = 'org-sync-test';
     const syncedId = 'b1111111-1111-4111-8111-111111111111';
-    useAuthStore.setState({ accessToken: 'test-token' } as any);
+    useAuthStore.setState({
+      user: {
+        id: 'u-sync-test',
+        teamId: orgId,
+        teamName: 'Sync Org',
+        email: 'admin@test.local',
+        role: 'OWNER',
+        membershipStatus: 'ACTIVE',
+        memberships: [
+          {
+            teamId: orgId,
+            teamName: 'Sync Org',
+            role: 'OWNER',
+            membershipStatus: 'ACTIVE',
+          },
+        ],
+      },
+      accessToken: 'test-token',
+    } as any);
     useScheduleStore.setState({
       teamId: orgId,
       departmentItems: [
@@ -223,7 +241,7 @@ describe('Multi-Tenant SaaS Acceptance Checks', () => {
       expect(items[0].name).toBe('Ikeja Server Hub');
     } finally {
       globalThis.fetch = prevFetch;
-      useAuthStore.setState({ accessToken: null } as any);
+      useAuthStore.setState({ user: null, accessToken: null } as any);
     }
   });
 });

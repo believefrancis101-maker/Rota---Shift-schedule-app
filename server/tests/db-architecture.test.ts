@@ -16,6 +16,7 @@ import {
   getMigrationStatus,
   getMigrationConnectionStrings,
 } from '../src/db/migrator.js';
+import { assertApprovedMigrationTarget } from './support/test-env-guard.js';
 
 describe('PostgreSQL + Kysely + Tracked Migrations & Tenant RLS Architecture', () => {
   it('reuses cached Kysely instances over existing pg.Pool and shard pools', () => {
@@ -57,7 +58,9 @@ describe('PostgreSQL + Kysely + Tracked Migrations & Tenant RLS Architecture', (
       return;
     }
 
-    const adminPool = new pg.Pool({ connectionString: getMigrationConnectionStrings()[0].url, max: 2 });
+    assertApprovedMigrationTarget((primaryPool as any).options.connectionString);
+    const migrationUrl = assertApprovedMigrationTarget(getMigrationConnectionStrings()[0].url);
+    const adminPool = new pg.Pool({ connectionString: migrationUrl, max: 2 });
     try {
       const firstRun = await runMigrationsForPool(adminPool);
       const secondRun = await runMigrationsForPool(adminPool);

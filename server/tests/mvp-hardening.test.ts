@@ -16,6 +16,11 @@ import {
   runMigrationsForPool,
 } from '../src/db/migrator.js';
 
+const resolveMig = (name: string) => {
+  const a = path.resolve(process.cwd(), 'src/db/migrations', name);
+  if (fs.existsSync(a)) return a;
+  return path.resolve(process.cwd(), 'server/src/db/migrations', name);
+};
 describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees & Branch Integrity)', () => {
   it('1. isolates staff_availability per (team_id, user_id, day_of_week) for multi-organization workers', async () => {
     const health = await checkDatabaseHealth();
@@ -66,7 +71,7 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
     const invB = await request(app)
       .post(`/api/teams/${teamB}/invites`)
       .set('Authorization', `Bearer ${orgB.body.accessToken}`)
-      .send({ email: johnEmail, role: 'STAFF', fullName: 'John Multi' });
+      .send({ email: johnEmail, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'], fullName: 'John Multi' });
     expect(invA.status).toBe(201);
     expect(invB.status).toBe(201);
 
@@ -77,6 +82,7 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
       name: 'John Multi',
       accountType: 'WORKER',
       inviteCode: invA.body.inviteCode,
+      inviteToken: invA.body.rawToken,
     });
     expect(johnSignup.status).toBe(201);
     const johnId = johnSignup.body.user.id as string;
@@ -85,7 +91,7 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
     const johnJoinB = await request(app)
       .post('/api/teams/join')
       .set('Authorization', `Bearer ${johnToken}`)
-      .send({ inviteCode: invB.body.inviteCode });
+      .send({ inviteCode: invB.body.inviteCode, inviteToken: invB.body.rawToken });
     expect(johnJoinB.status).toBe(200);
     expect(johnJoinB.body.memberships.length).toBe(2);
 
@@ -166,24 +172,39 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
 
     await request(app)
       .post('/api/auth/verification/verify')
+      .set('Authorization', `Bearer ${orgA.body.accessToken}`)
+      .send({ code: orgA.body.devVerificationCode });
+    await request(app)
+      .post('/api/auth/verification/verify')
       .set('Authorization', `Bearer ${orgB.body.accessToken}`)
       .send({ code: orgB.body.devVerificationCode });
 
-    // Activate STARTER plan (5-seat hard cap) on Team B
-    const actB = await request(app)
-      .post(`/api/teams/${teamB}/billing/activate`)
-      .set('Authorization', `Bearer ${orgB.body.accessToken}`)
-      .send({ targetPlan: 'STARTER', targetSeats: 5 });
-    expect(actB.status).toBe(200);
+    // Test setup only: apply the STARTER 5-seat cap directly in the database.
+    // The legacy billing activation endpoint is disabled and must not be used.
+    const setupPool = new pg.Pool({ connectionString: getMigrationConnectionStrings()[0].url, max: 1 });
+    try {
+      await setupPool.query(
+        `UPDATE teams SET plan = 'STARTER', seats_limit = 5, extra_seats = 0, updated_at = NOW() WHERE id = $1`,
+        [teamB]
+      );
+    } finally {
+      await setupPool.end().catch(() => {});
+    }
 
     // Worker signs up into Team A first (so users.team_id = teamA) and then joins Team B via team_memberships
     const multiEmail = `multi.seat.${ts}@example.com`;
+    const invMultiA = await request(app)
+      .post(`/api/teams/${teamA}/invites`)
+      .set('Authorization', `Bearer ${orgA.body.accessToken}`)
+      .send({ email: multiEmail, role: 'STAFF', fullName: 'Multi Seat Worker' });
+    expect(invMultiA.status).toBe(201);
     const workerSignup = await request(app).post('/api/auth/signup').send({
       email: multiEmail,
       password: 'Password123!',
       name: 'Multi Seat Worker',
       accountType: 'WORKER',
-      inviteCode: orgA.body.team.inviteCode,
+      inviteCode: invMultiA.body.inviteCode,
+      inviteToken: invMultiA.body.rawToken,
     });
     expect(workerSignup.status).toBe(201);
     const workerId = workerSignup.body.user.id as string;
@@ -192,23 +213,29 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
     const invMultiB = await request(app)
       .post(`/api/teams/${teamB}/invites`)
       .set('Authorization', `Bearer ${orgB.body.accessToken}`)
-      .send({ email: multiEmail, role: 'STAFF' });
+      .send({ email: multiEmail, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'] });
     expect(invMultiB.status).toBe(201);
 
     await request(app)
       .post('/api/teams/join')
       .set('Authorization', `Bearer ${workerSignup.body.accessToken}`)
-      .send({ inviteCode: orgB.body.team.inviteCode });
+      .send({ inviteCode: invMultiB.body.inviteCode, inviteToken: invMultiB.body.rawToken });
 
     // Join 3 more workers to Team B via inviteCode so Team B has 5 members total in team_memberships (Owner B + MultiWorker + 3 = 5)
     const extraWorkerIds: string[] = [];
     for (let i = 1; i <= 3; i++) {
+      const extraEmail = `extra.seat.${i}.${ts}@example.com`;
+      const invExtra = await request(app)
+        .post(`/api/teams/${teamB}/invites`)
+        .set('Authorization', `Bearer ${orgB.body.accessToken}`)
+        .send({ email: extraEmail, role: 'STAFF', fullName: `Extra Worker ${i}` });
+      expect(invExtra.status).toBe(201);
       const wRes = await request(app).post('/api/auth/signup').send({
-        email: `extra.seat.${i}.${ts}@example.com`,
+        email: extraEmail,
         password: 'Password123!',
         name: `Extra Worker ${i}`,
         accountType: 'WORKER',
-        inviteCode: orgB.body.team.inviteCode,
+        inviteCode: invExtra.body.inviteCode,
       });
       expect(wRes.status).toBe(201);
       extraWorkerIds.push(wRes.body.user.id);
@@ -223,18 +250,26 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
       expect(summary.body.activeSeats).toBe(2);
       expect(summary.body.pendingSeats).toBe(3);
 
-      // Approving 1 of the pending workers succeeds (3 active <= 5)
+      // Approving 1 of the pending workers succeeds (3 active <= 5) with PD-3.0-014 fields
       const approve1 = await request(app)
         .post(`/api/teams/${teamB}/members/${extraWorkerIds[0]}/review`)
         .set('Authorization', `Bearer ${orgB.body.accessToken}`)
-        .send({ decision: 'APPROVE' });
+        .send({
+          decision: 'APPROVE',
+          relationshipConfirmed: true,
+          relationshipType: 'EMPLOYEE',
+          primaryWorkplace: 'Main',
+          department: 'Operations',
+          role: 'STAFF',
+          position: 'Staff Member',
+        });
       expect(approve1.status).toBe(200);
 
       // Trying to invite a 6th seat (Owner+Multi+3 extra = 5 used in team_memberships) is rejected!
       const invite6 = await request(app)
         .post(`/api/teams/${teamB}/invites`)
         .set('Authorization', `Bearer ${orgB.body.accessToken}`)
-        .send({ email: `sixth.${ts}@example.com`, role: 'STAFF' });
+        .send({ email: `sixth.${ts}@example.com`, role: 'STAFF', assignedBranch: 'Main', authorizedBranches: ['Main'] });
       expect(invite6.status).toBe(403);
       expect(invite6.body.error).toMatch(/seat|capacity|limit|upgrade/i);
     } finally {
@@ -283,7 +318,7 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
           department: 'Sales',
           invitedEmail: aliceEmail,
           assignedStaffName: 'Alice OrgB',
-          startTime: sStart,
+          branch: 'Main', startTime: sStart,
           endTime: sEnd,
         });
       expect(crossCreate.status).toBe(403);
@@ -296,7 +331,7 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
         .send({
           roleRequired: 'Cashier',
           department: 'Sales',
-          startTime: sStart,
+          branch: 'Main', startTime: sStart,
           endTime: sEnd,
           status: 'OPEN',
         });
@@ -364,6 +399,7 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
       name: 'Kemi Staff',
       accountType: 'WORKER',
       inviteCode: empInv.body.inviteCode,
+      inviteToken: empInv.body.rawToken,
     });
     expect(empSignup.status).toBe(201);
     const empId = empSignup.body.user.id as string;
@@ -511,12 +547,23 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
     const teamA = orgA.body.user.teamId as string;
     const teamB = orgB.body.user.teamId as string;
 
+    await request(app)
+      .post('/api/auth/verification/verify')
+      .set('Authorization', `Bearer ${orgA.body.accessToken}`)
+      .send({ code: orgA.body.devVerificationCode });
+    const staffEmail = `avail2-staff-${ts}@example.com`;
+    const staffInv = await request(app)
+      .post(`/api/teams/${teamA}/invites`)
+      .set('Authorization', `Bearer ${orgA.body.accessToken}`)
+      .send({ email: staffEmail, role: 'STAFF', fullName: 'Rejected Check Staff' });
+    expect(staffInv.status).toBe(201);
+
     const staffRes = await request(app).post('/api/auth/signup').send({
-      email: `avail2-staff-${ts}@example.com`,
+      email: staffEmail,
       password: 'Password123!',
       name: 'Rejected Check Staff',
       accountType: 'WORKER',
-      inviteCode: orgA.body.team.inviteCode,
+      inviteCode: staffInv.body.inviteCode,
     });
     expect(staffRes.status).toBe(201);
     const staffId = staffRes.body.user.id as string;
@@ -528,7 +575,16 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
         .put(`/api/teams/${teamA}/availability/me`)
         .set('Authorization', `Bearer ${staffToken}`)
         .send({ availability: [{ dayIndex: 1, isAvailable: true, preferredWindow: 'MORNING' }] });
-      expect(validPut.status).toBe(200);
+      // Stage 3.1: PENDING membership is not ACTIVE - DB-authoritative access requires ACTIVE.
+      expect(validPut.status).toBe(403);
+
+      // Activate membership to verify legitimate same-org availability write.
+      await primaryPool.query("UPDATE team_memberships SET membership_status='ACTIVE' WHERE team_id=$1 AND user_id=$2", [teamA, staffId]);
+      const activePut = await request(app)
+        .put(`/api/teams/${teamA}/availability/me`)
+        .set('Authorization', `Bearer ${staffToken}`)
+        .send({ availability: [{ dayIndex: 1, isAvailable: true, preferredWindow: 'MORNING' }] });
+      expect(activePut.status).toBe(200);
 
       // Cross-org team availability route is rejected (403)
       const crossOrgPut = await request(app)
@@ -611,7 +667,7 @@ describe('Phase 1 Targeted MVP Hardening (Multi-Org Accounts, Seats, Assignees &
         );
 
         fs.copyFileSync(
-          path.resolve(process.cwd(), 'src/db/migrations/006_mvp_hardening.sql'),
+          resolveMig('006_mvp_hardening.sql'),
           path.join(tmpDir, '006_mvp_hardening.sql')
         );
         const migRes = await runMigrationsForPool(isolatedPool, {

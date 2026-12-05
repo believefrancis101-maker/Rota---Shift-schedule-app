@@ -94,11 +94,19 @@ export async function handleGoogleSignIn(
     );
 
     if (existingUserRes.rowCount && existingUserRes.rowCount > 0) {
-      // Existing user: log in immediately
+      // Existing user: resolve active org membership from team_memberships (AF-05).
       const user = existingUserRes.rows[0];
       userId = user.id;
-      teamId = user.team_id;
-      role = user.role;
+      const memRes = await dbPool.query<{ team_id: string; role: 'OWNER' | 'MANAGER' | 'STAFF' }>(
+        `SELECT team_id, role
+         FROM team_memberships
+         WHERE user_id = $1 AND membership_status = 'ACTIVE'
+         ORDER BY CASE WHEN team_id = $2 THEN 0 ELSE 1 END, joined_at DESC
+         LIMIT 1`,
+        [userId, targetTeamId || user.team_id || '']
+      );
+      teamId = memRes.rows[0]?.team_id ?? '';
+      role = memRes.rows[0]?.role ?? 'STAFF';
     } else {
       // New user signing in with Google: create account & default team
       await dbPool.query('BEGIN');

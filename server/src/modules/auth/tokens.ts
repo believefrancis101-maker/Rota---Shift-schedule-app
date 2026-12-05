@@ -106,6 +106,16 @@ export async function rotateRefreshToken(
     [tokenRecord.id]
   );
 
+  const activeMemRes = await dbPool.query<{ team_id: string; role: 'OWNER' | 'MANAGER' | 'STAFF' }>(
+    `SELECT team_id, role
+     FROM team_memberships
+     WHERE user_id = $1 AND membership_status = 'ACTIVE'
+     ORDER BY CASE WHEN team_id = $2 THEN 0 ELSE 1 END, joined_at DESC
+     LIMIT 1`,
+    [tokenRecord.user_id, tokenRecord.team_id || '']
+  );
+  const activeMem = activeMemRes.rows[0];
+
   // Issue new token in same family
   const { rawRefreshToken } = await issueRefreshToken(
     dbPool,
@@ -115,9 +125,9 @@ export async function rotateRefreshToken(
 
   const userPayload: TokenUserPayload = {
     userId: tokenRecord.user_id,
-    teamId: tokenRecord.team_id,
+    teamId: activeMem?.team_id ?? '',
     email: tokenRecord.email,
-    role: tokenRecord.role,
+    role: activeMem?.role ?? 'STAFF',
   };
 
   const newAccessToken = generateAccessToken(userPayload);

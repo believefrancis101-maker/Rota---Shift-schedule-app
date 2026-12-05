@@ -49,6 +49,55 @@ export interface DepartmentsTable {
   created_at: Generated<Date>;
 }
 
+export interface WorkplacesTable {
+  id: string;
+  team_id: string;
+  name: string;
+  name_normalized: string;
+  status: Generated<string>;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+  created_by: string | null;
+  updated_by: string | null;
+  deactivated_at: Date | null;
+  deactivated_by: string | null;
+}
+
+export interface WorkplaceDeactivationReviewsTable {
+  id: string;
+  team_id: string;
+  workplace_id: string;
+  status: Generated<string>;
+  requested_by: string;
+  requested_at: Generated<Date>;
+  reviewed_by: string | null;
+  reviewed_at: NullableTimestampCol;
+  applied_at: NullableTimestampCol;
+  snapshot_hash: string;
+  idempotency_key: string | null;
+  summary: unknown;
+  decision_notes: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface WorkplaceDeactivationShiftDecisionsTable {
+  id: string;
+  team_id: string;
+  review_id: string;
+  shift_id: string;
+  original_workplace_id: string;
+  decision: string | null;
+  target_workplace_id: string | null;
+  reason: string | null;
+  resulting_status: string | null;
+  decided_by: string | null;
+  decided_at: NullableTimestampCol;
+  applied_at: NullableTimestampCol;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
 export interface UsersTable {
   id: string;
   team_id: string | null;
@@ -89,8 +138,124 @@ export interface TeamMembershipsTable {
   max_working_days: number | null;
   target_weekly_hours: number | null;
   max_weekly_hours: number | null;
+  manager_permissions_configured: Generated<boolean>;
+  manager_permissions_configured_at: NullableTimestampCol;
+  manager_permissions_configured_by: string | null;
+  department: string | null;
+  position: string | null;
+  relationship_verified: Generated<boolean>;
+  relationship_type: string | null;
+  relationship_verified_at: NullableTimestampCol;
+  relationship_verified_by: string | null;
+  relationship_note: string | null;
   joined_at: Generated<Date>;
   updated_at: TimestampCol;
+}
+
+export interface MembershipWorkplacesTable {
+  id: string;
+  team_id: string;
+  membership_id: string;
+  workplace_id: string;
+  relationship_type: string;
+  status: Generated<string>;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+  created_by: string | null;
+  updated_by: string | null;
+}
+
+export interface WorkplaceLegacyScanRunsTable {
+  id: string;
+  team_id: string;
+  status: Generated<string>;
+  started_at: Generated<Date>;
+  completed_at: Date | null;
+  started_by: string | null;
+  completed_by: string | null;
+  source_inventory: Generated<unknown>;
+  inventory_hash: string;
+  total_eligible_values: Generated<number>;
+  candidate_count: Generated<number>;
+  quarantine_count: Generated<number>;
+  blocking_quarantine_count: Generated<number>;
+  notes: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface WorkplaceLegacyMappingCandidatesTable {
+  id: string;
+  team_id: string;
+  source_table: string;
+  source_field: string;
+  source_membership_id: string | null;
+  source_invitation_id: string | null;
+  source_shift_id: string | null;
+  source_requirement_id: string | null;
+  legacy_value_raw: string | null;
+  legacy_value_normalized: string | null;
+  source_value_index: number | null;
+  source_snapshot: Generated<unknown>;
+  candidate_workplace_id: string | null;
+  candidate_match_type: Generated<string>;
+  confidence: Generated<string>;
+  ambiguity_reason_code: string | null;
+  status: Generated<string>;
+  is_blocking: Generated<boolean>;
+  scan_run_id: string | null;
+  reviewed_by: string | null;
+  reviewed_at: Date | null;
+  review_note: string | null;
+  invalidated_by: string | null;
+  invalidated_at: Date | null;
+  invalidation_reason: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface WorkplaceLegacyQuarantineItemsTable {
+  id: string;
+  team_id: string;
+  candidate_id: string;
+  source_table: string;
+  source_field: string;
+  source_membership_id: string | null;
+  source_invitation_id: string | null;
+  source_shift_id: string | null;
+  source_requirement_id: string | null;
+  legacy_value_raw: string | null;
+  legacy_value_normalized: string | null;
+  source_value_index: number | null;
+  source_snapshot: Generated<unknown>;
+  quarantine_reason_code: string;
+  status: Generated<string>;
+  blocks_cutover: Generated<boolean>;
+  blocks_manager_authority: Generated<boolean>;
+  scan_run_id: string | null;
+  reviewed_by: string | null;
+  reviewed_at: Date | null;
+  review_note: string | null;
+  invalidated_by: string | null;
+  invalidated_at: Date | null;
+  invalidation_reason: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface WorkplaceLegacyRemediationAuditTable {
+  id: string;
+  team_id: string;
+  candidate_id: string;
+  quarantine_id: string | null;
+  actor_user_id: string;
+  action_type: string;
+  before_snapshot: unknown | null;
+  after_snapshot: unknown;
+  reason: string | null;
+  metadata: Generated<unknown>;
+  txid: Generated<number | string>;
+  created_at: Generated<Date>;
 }
 
 export interface TeamInvitationsTable {
@@ -108,8 +273,22 @@ export interface TeamInvitationsTable {
   token_hash: string;
   status: Generated<string>;
   invited_by: string | null;
+  requested_manager_permissions: Generated<string[]>;
+  manager_permissions_configured: Generated<boolean>;
+  manager_permissions_configured_at: NullableTimestampCol;
+  manager_permissions_configured_by: string | null;
   expires_at: TimestampCol;
   created_at: Generated<Date>;
+}
+
+export interface InvitationPermissionGrantsTable {
+  id: string;
+  team_id: string;
+  invitation_id: string;
+  permission_id: string;
+  granted_by: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
 }
 
 export interface RefreshTokensTable {
@@ -373,9 +552,18 @@ export interface RotaDatabase {
   teams: TeamsTable;
   team_employee_sequences: TeamEmployeeSequencesTable;
   departments: DepartmentsTable;
+  workplaces: WorkplacesTable;
+  workplace_deactivation_reviews: WorkplaceDeactivationReviewsTable;
+  workplace_deactivation_shift_decisions: WorkplaceDeactivationShiftDecisionsTable;
   users: UsersTable;
   team_memberships: TeamMembershipsTable;
+  membership_workplaces: MembershipWorkplacesTable;
+  workplace_legacy_scan_runs: WorkplaceLegacyScanRunsTable;
+  workplace_legacy_mapping_candidates: WorkplaceLegacyMappingCandidatesTable;
+  workplace_legacy_quarantine_items: WorkplaceLegacyQuarantineItemsTable;
+  workplace_legacy_remediation_audit: WorkplaceLegacyRemediationAuditTable;
   team_invitations: TeamInvitationsTable;
+  invitation_permission_grants: InvitationPermissionGrantsTable;
   refresh_tokens: RefreshTokensTable;
   magic_links: MagicLinksTable;
   shifts: ShiftsTable;

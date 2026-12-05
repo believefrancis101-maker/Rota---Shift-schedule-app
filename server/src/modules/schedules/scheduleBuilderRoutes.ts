@@ -11,11 +11,27 @@ import {
   type BuilderShiftInput,
 } from '../shifts/conflicts.js';
 import { isValidIsoDate } from '../requests/requestRoutes.js';
+import {
+  authorizeActiveOrgMembership,
+  assertBranchAccess,
+  canAccessBranch,
+  constrainBranchFilter,
+  filterRowsByBranch,
+  toAuthorizationHttpFailure,
+  type WorkplaceScope,
+  MANAGER_PERMISSION_IDS,
+} from '../auth/authorization.js';
 
 export interface ScheduleBuilderRoutesDeps {
   authenticate: RequestHandler;
   enforceTenantIsolation: RequestHandler;
   requireActiveWorkspace: RequestHandler;
+  requireOrgAccess: (opts?: {
+    allowedRoles?: Array<'OWNER' | 'MANAGER' | 'STAFF'>;
+    requiredPermissions?: string[];
+    requiredAnyPermissions?: string[];
+    requireManagerConfigured?: boolean;
+  }) => RequestHandler;
   primaryPool: Pool;
   getDbClientForRead: (userId?: string) => Promise<Pool>;
   isInMemoryFallbackAllowed: () => boolean;
@@ -27,6 +43,13 @@ export interface ScheduleBuilderRoutesDeps {
     exists: boolean;
     membershipStatus?: string;
     role?: string;
+    assignedBranch?: string | null;
+    authorizedBranches?: string[] | null;
+    dbUnavailable?: boolean;
+    isOrgWide?: boolean;
+    membershipId?: string;
+    managerPermissionsConfigured?: boolean;
+    permissions?: string[];
   }>;
   inMemoryTeams: Map<string, any>;
   inMemoryShiftsByTeam: Map<string, any[]>;
@@ -54,31 +77,159 @@ function getMondayOfCurrentWeek(): string {
   return d.toISOString().slice(0, 10);
 }
 
-async function ensureManagerRole(
+type TxQueryable = { query: (sql: string, params?: any[]) => Promise<any> };
+
+type TxAuthResult =
+  | { ok: true; role: 'OWNER' | 'MANAGER'; membershipId: string; scope: WorkplaceScope }
+  | { ok: false; status: number; body: any };
+
+async function authorizeProtectedMutationInTx(
+  tx: TxQueryable,
   teamId: string,
   userId: string,
-  _tokenRole: string,
-  deps: ScheduleBuilderRoutesDeps
-): Promise<{ allowed: boolean; role?: string; dbUnavailable?: boolean }> {
+  opts: {
+    allowedRoles: Array<'OWNER' | 'MANAGER'>;
+    requiredPermissions?: string[]; // required for MANAGER; OWNER bypasses grant table but must be active owner in org
+    ownerOnly?: boolean;
+  }
+): Promise<TxAuthResult> {
+  const requiredPermissions = Array.from(
+    new Set((opts.requiredPermissions || []).map((p) => String(p || '').trim()).filter(Boolean))
+  );
+  for (const perm of requiredPermissions) {
+    if (!MANAGER_PERMISSION_IDS.has(perm)) {
+      return {
+        ok: false,
+        status: 403,
+        body: { error: 'Unknown or unsupported permission required.', code: 'PERMISSION_REQUIRED', details: { permission: perm } },
+      };
+    }
+  }
+
+  // Lock membership row to serialize with permission config/revocation.
+  let mRes;
   try {
-    const dbRes = await deps.primaryPool.query<{ role: string; membership_status: string }>(
-      `SELECT role, membership_status FROM team_memberships WHERE team_id = $1 AND user_id = $2 LIMIT 1`,
+    mRes = await tx.query(
+      `SELECT id, role, membership_status, assigned_branch, authorized_branches, manager_permissions_configured
+       FROM team_memberships
+       WHERE team_id = $1 AND user_id = $2
+       FOR UPDATE`,
       [teamId, userId]
     );
-    const membership = dbRes.rows[0];
-    if (!membership) {
-      return { allowed: false };
+  } catch (err: any) {
+    const msg = String(err?.message || '').toLowerCase();
+    if (msg.includes('manager_permissions_configured') && msg.includes('column')) {
+      mRes = await tx.query(
+        `SELECT id, role, membership_status, assigned_branch, authorized_branches
+         FROM team_memberships
+         WHERE team_id = $1 AND user_id = $2
+         FOR UPDATE`,
+        [teamId, userId]
+      );
+    } else {
+      return { ok: false, status: 503, body: { error: 'Database unavailable while verifying authorisation.', code: 'DB_UNAVAILABLE' } };
     }
-
-    const role = membership.role;
-    const isActive = membership.membership_status === 'ACTIVE';
-    return {
-      allowed: isActive && (role === 'OWNER' || role === 'MANAGER'),
-      role,
-    };
-  } catch {
-    return { allowed: false, dbUnavailable: true };
   }
+
+  if ((mRes.rowCount ?? 0) === 0) {
+    return { ok: false, status: 403, body: { error: 'Active organisation membership required.', code: 'MEMBERSHIP_NOT_FOUND' } };
+  }
+  const m = mRes.rows[0];
+  const role = String(m.role || '').toUpperCase();
+  const status = String(m.membership_status || '').toUpperCase();
+  const membershipId = String(m.id);
+
+  if (status !== 'ACTIVE') {
+    return { ok: false, status: 403, body: { error: 'Active organisation membership required.', code: 'MEMBERSHIP_INACTIVE' } };
+  }
+  if (role !== 'OWNER' && role !== 'MANAGER') {
+    return { ok: false, status: 403, body: { error: 'You do not have permission for this organisation action.', code: 'ROLE_FORBIDDEN' } };
+  }
+  if (!opts.allowedRoles.includes(role as any)) {
+    return { ok: false, status: 403, body: { error: 'You do not have permission for this organisation action.', code: 'ROLE_FORBIDDEN' } };
+  }
+
+  const assignedBranch = m.assigned_branch ?? null;
+  const authorizedBranchesRaw = Array.isArray(m.authorized_branches) ? m.authorized_branches : m.authorized_branches ? [m.authorized_branches] : [];
+  const normalizedBranches = Array.from(
+    new Set(
+      [assignedBranch, ...authorizedBranchesRaw]
+        .map((b: any) => String(b || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const isOrgWide = role === 'OWNER' ? normalizedBranches.length === 0 : false;
+  const scope: WorkplaceScope = {
+    teamId,
+    userId,
+    membershipId,
+    role: role as 'OWNER' | 'MANAGER',
+    membershipStatus: status,
+    assignedBranch: assignedBranch ? String(assignedBranch).trim() : null,
+    authorizedBranches: normalizedBranches,
+    isOrgWide,
+    managerPermissionsConfigured: role === 'MANAGER' ? m.manager_permissions_configured === true : false,
+    permissions: [],
+  };
+
+  if (opts.ownerOnly && role !== 'OWNER') {
+    return { ok: false, status: 403, body: { error: 'Only Organization Owners can perform this action.', code: 'OWNER_ONLY' } };
+  }
+
+  if (role === 'OWNER') {
+    return { ok: true, role: 'OWNER', membershipId, scope };
+  }
+
+  // MANAGER
+  if (m.manager_permissions_configured !== true) {
+    return {
+      ok: false,
+      status: 403,
+      body: { error: 'Manager permissions must be configured by an Owner before protected Manager operations are allowed.', code: 'MANAGER_NOT_CONFIGURED' },
+    };
+  }
+
+  if (requiredPermissions.length > 0) {
+    try {
+      const pRes = await tx.query(
+        `SELECT permission_id FROM membership_permission_grants
+         WHERE team_id = $1 AND membership_id = $2 AND permission_id = ANY($3::text[])`,
+        [teamId, membershipId, requiredPermissions]
+      );
+      const granted = new Set((pRes.rows || []).map((r: any) => String(r.permission_id)));
+      const missing = requiredPermissions.filter((p) => !granted.has(p));
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          status: 403,
+          body: { error: 'Required Manager permission is not granted.', code: 'PERMISSION_REQUIRED', details: { missingPermissions: missing } },
+        };
+      }
+      scope.permissions = Array.from(granted) as string[];
+    } catch {
+      return { ok: false, status: 503, body: { error: 'Database unavailable while verifying manager permissions.', code: 'DB_UNAVAILABLE' } };
+    }
+  }
+
+  return { ok: true, role: 'MANAGER', membershipId, scope };
+}
+
+function isBranchInScope(scope: WorkplaceScope, branch: string | null | undefined): boolean {
+  return canAccessBranch(scope, branch);
+}
+
+function assertBranchesInScope(
+  scope: WorkplaceScope,
+  branches: Array<string | null | undefined>,
+  resourceLabel: string
+): { ok: true } | { ok: false; status: number; body: any } {
+  for (const b of branches) {
+    const denial = assertBranchAccess(scope, b, { resourceLabel });
+    if (denial) {
+      return { ok: false, status: denial.status, body: toAuthorizationHttpFailure(denial) };
+    }
+  }
+  return { ok: true };
 }
 
 export function registerScheduleBuilderRoutes(
@@ -103,17 +254,12 @@ export function registerScheduleBuilderRoutes(
     '/api/teams/:teamId/schedule-builder',
     authenticate,
     enforceTenantIsolation,
+    deps.requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER'], requiredPermissions: ['SCHED.SHIFTS.VIEW'] }),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
-      const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
-      if (roleChk.dbUnavailable) {
-        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
-        return;
-      }
-      if (!roleChk.allowed) {
-        res.status(403).json({
-          error: 'Only Organization Owners and Managers can access the Weekly Schedule Builder.',
-        });
+      const actorScope = (req as any).orgScope as WorkplaceScope | undefined;
+      if (!actorScope) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.', code: 'DB_UNAVAILABLE' });
         return;
       }
 
@@ -130,10 +276,19 @@ export function registerScheduleBuilderRoutes(
       const weekStart = rawWeekStart;
       const weekEndExclusive = addDaysIso(weekStart, 7);
       const weekEnd = addDaysIso(weekStart, 6);
-      const branchFilter =
-        typeof req.query.branch === 'string' && req.query.branch.trim() && req.query.branch !== 'ALL'
-          ? req.query.branch.trim()
-          : null;
+
+      const branchFilterResult = constrainBranchFilter(
+        actorScope,
+        typeof req.query.branch === 'string' ? req.query.branch : null
+      );
+      if (!('ok' in branchFilterResult) || !branchFilterResult.ok) {
+        const failure = branchFilterResult as any;
+        res.status(failure.status || 403).json(toAuthorizationHttpFailure(failure));
+        return;
+      }
+      const branchFilter = branchFilterResult.branch;
+      const actorBranches = Array.isArray(actorScope.authorizedBranches) ? actorScope.authorizedBranches : [];
+      const actorIsOrgWide = actorScope.isOrgWide === true;
       const deptFilter =
         typeof req.query.department === 'string' && req.query.department.trim() && req.query.department !== 'ALL'
           ? req.query.department.trim()
@@ -409,6 +564,23 @@ export function registerScheduleBuilderRoutes(
         };
       });
 
+      if (!actorIsOrgWide) {
+        const allowed = new Set(actorBranches.map((b: string) => b.toLowerCase()));
+        shifts = shifts.filter((s: any) => {
+          const br = String(s.branch || s.assignedBranch || '').trim().toLowerCase();
+          return br ? allowed.has(br) : false;
+        });
+        members = members.filter((m: any) => {
+          const branches = Array.isArray(m.authorizedBranches) ? m.authorizedBranches : [];
+          const assigned = m.assignedBranch ? [m.assignedBranch] : [];
+          const all = [...branches, ...assigned].map((b: any) => String(b || '').trim().toLowerCase()).filter(Boolean);
+          return all.length === 0 ? false : all.some((b: string) => allowed.has(b));
+        });
+        const memberIdSet = new Set(members.map((m: any) => m.id));
+        for (const k of Array.from(leaveByUser.keys())) { if (!memberIdSet.has(k)) leaveByUser.delete(k); }
+        for (const k of Array.from(availByUser.keys())) { if (!memberIdSet.has(k)) availByUser.delete(k); }
+      }
+
       const builderShifts: BuilderShiftInput[] = shifts.map((s) => ({
         id: s.id,
         assignedUserId: s.assignedUserId || s.userId,
@@ -478,15 +650,12 @@ export function registerScheduleBuilderRoutes(
     authenticate,
     enforceTenantIsolation,
     requireActiveWorkspace,
+    deps.requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER'] }),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
-      const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
-      if (roleChk.dbUnavailable) {
-        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
-        return;
-      }
-      if (!roleChk.allowed) {
-        res.status(403).json({ error: 'Only Organization Owners and Managers can edit staffing requirements.' });
+      const actor = (req as any).orgScope as WorkplaceScope | undefined;
+      if (!actor) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.', code: 'DB_UNAVAILABLE' });
         return;
       }
 
@@ -496,6 +665,11 @@ export function registerScheduleBuilderRoutes(
         return;
       }
 
+      const hasTeamDefaults = teamDefaults !== undefined && teamDefaults !== null;
+      const hasMemberLimits = Array.isArray(memberLimits) && memberLimits.length > 0;
+      const hasRequirements = Array.isArray(requirements) && requirements.length > 0;
+
+      // Validate and normalize staffing requirements up front (no DB writes).
       const normalizedReqs: StaffingRequirementRule[] = [];
       if (Array.isArray(requirements)) {
         for (const r of requirements) {
@@ -503,6 +677,8 @@ export function registerScheduleBuilderRoutes(
           const win = String(r?.shiftWindow || '').toUpperCase();
           const count = Number(r?.requiredCount);
           const dept = String(r?.department || 'ALL').trim() || 'ALL';
+          const branchRaw = (r as any)?.branch;
+          const branch = typeof branchRaw === 'string' && branchRaw.trim() ? branchRaw.trim() : null;
           if (
             !Number.isInteger(dayIdx) ||
             dayIdx < 0 ||
@@ -520,65 +696,181 @@ export function registerScheduleBuilderRoutes(
             shiftWindow: win as 'MORNING' | 'EVENING' | 'NIGHT',
             requiredCount: count,
             department: dept,
+            ...(branch ? { branch } : {}),
+          } as any);
+        }
+      }
+
+      // Category authority checks before any DB mutation.
+      // Team defaults and weekly staffing requirements are organisation-wide in the current model
+      // and must remain Owner-only. Member limits are workplace-scoped and may use SCHED.SHIFTS.EDIT.
+      if ((hasTeamDefaults || hasRequirements) && actor.role !== 'OWNER') {
+        res.status(403).json({
+          error: hasTeamDefaults
+            ? 'Only Organization Owners can change organisation-wide team defaults.'
+            : 'Only Organization Owners can change organisation-wide weekly staffing requirements.',
+          code: 'OWNER_ONLY',
+        });
+        return;
+      }
+
+      const needsSchedEdit = hasMemberLimits;
+      if (needsSchedEdit && actor.role === 'MANAGER') {
+        // Pre-check for clearer error; authoritative check is revalidated in tx.
+        if (actor.managerPermissionsConfigured !== true) {
+          res.status(403).json({ error: 'Manager permissions must be configured by an Owner before protected Manager operations are allowed.', code: 'MANAGER_NOT_CONFIGURED' });
+          return;
+        }
+        if (!Array.isArray((actor as any).permissions) || !(actor as any).permissions.includes('SCHED.SHIFTS.EDIT')) {
+          res.status(403).json({ error: 'Required Manager permission is not granted.', code: 'PERMISSION_REQUIRED', details: { missingPermissions: ['SCHED.SHIFTS.EDIT'] } });
+          return;
+        }
+      }
+
+      // Validate memberLimits shape before tx.
+      const normalizedMemberLimits: Array<{
+        userId: string;
+        targetWorkingDays?: number | null;
+        maxWorkingDays?: number | null;
+        targetWeeklyHours?: number | null;
+        maxWeeklyHours?: number | null;
+      }> = [];
+      if (Array.isArray(memberLimits)) {
+        for (const ml of memberLimits) {
+          const userId = String(ml?.userId || '').trim();
+          if (!userId) continue;
+          normalizedMemberLimits.push({
+            userId,
+            ...(ml.targetWorkingDays !== undefined ? { targetWorkingDays: ml.targetWorkingDays === null ? null : Number(ml.targetWorkingDays) } : {}),
+            ...(ml.maxWorkingDays !== undefined ? { maxWorkingDays: ml.maxWorkingDays === null ? null : Number(ml.maxWorkingDays) } : {}),
+            ...(ml.targetWeeklyHours !== undefined ? { targetWeeklyHours: ml.targetWeeklyHours === null ? null : Number(ml.targetWeeklyHours) } : {}),
+            ...(ml.maxWeeklyHours !== undefined ? { maxWeeklyHours: ml.maxWeeklyHours === null ? null : Number(ml.maxWeeklyHours) } : {}),
           });
         }
       }
 
       try {
-        await withTenantTransaction(teamId, async (trx) => {
-          if (teamDefaults && typeof teamDefaults === 'object') {
+        await withTenantPgClient(teamId, async (client) => {
+          // Atomic tx-aware authorization.
+          if (actor.role === 'OWNER') {
+            const ownerAuth = await authorizeProtectedMutationInTx(client, teamId, req.user!.id, {
+              allowedRoles: ['OWNER', 'MANAGER'],
+            });
+            if (!ownerAuth.ok) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: ownerAuth });
+          } else {
+            // MANAGER: member limits may use SCHED.SHIFTS.EDIT; team defaults and weekly staffing
+            // requirements are organisation-wide in the current model and remain Owner-only.
+            const requiredPermissions = needsSchedEdit ? ['SCHED.SHIFTS.EDIT'] : [];
+            const mgrAuth = await authorizeProtectedMutationInTx(client, teamId, req.user!.id, {
+              allowedRoles: ['OWNER', 'MANAGER'],
+              requiredPermissions,
+            });
+            if (!mgrAuth.ok) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: mgrAuth });
+
+            if (hasTeamDefaults || hasRequirements) {
+              throw Object.assign(new Error('AUTHZ_FAIL'), {
+                authz: {
+                  ok: false,
+                  status: 403,
+                  body: {
+                    error: hasTeamDefaults
+                      ? 'Only Organization Owners can change organisation-wide team defaults.'
+                      : 'Only Organization Owners can change organisation-wide weekly staffing requirements.',
+                    code: 'OWNER_ONLY',
+                  },
+                },
+              });
+            }
+
+            // Member limits: verify each target member is in same org and within manager workplace authority.
+            for (const ml of normalizedMemberLimits) {
+              const memRes = await client.query(
+                `SELECT user_id, membership_status, assigned_branch, authorized_branches
+                 FROM team_memberships
+                 WHERE team_id = $1 AND user_id = $2
+                 LIMIT 1`,
+                [teamId, ml.userId]
+              );
+              if ((memRes.rowCount ?? 0) === 0) {
+                throw Object.assign(new Error('AUTHZ_FAIL'), {
+                  authz: { ok: false, status: 403, body: { error: 'Target member does not belong to the requested organisation.', code: 'RESOURCE_ORG_MISMATCH' } },
+                });
+              }
+              const target = memRes.rows[0];
+              if (String(target.membership_status || '').toUpperCase() !== 'ACTIVE') {
+                throw Object.assign(new Error('AUTHZ_FAIL'), {
+                  authz: { ok: false, status: 403, body: { error: 'Target member membership is not active.', code: 'MEMBERSHIP_INACTIVE' } },
+                });
+              }
+              const targetAssigned = target.assigned_branch ? String(target.assigned_branch).trim() : '';
+              const targetAuth = Array.isArray(target.authorized_branches) ? target.authorized_branches : [];
+              const targetBranches = Array.from(new Set([targetAssigned, ...targetAuth.map((b: any) => String(b || '').trim())].filter(Boolean)));
+              if (targetBranches.length === 0) {
+                throw Object.assign(new Error('AUTHZ_FAIL'), {
+                  authz: { ok: false, status: 403, body: { error: 'Target member workplace scope is missing or unverifiable.', code: 'WORKPLACE_SCOPE_UNVERIFIABLE' } },
+                });
+              }
+              for (const b of targetBranches) {
+                const denial = assertBranchAccess(mgrAuth.scope, b, { resourceLabel: 'target member workplace' });
+                if (denial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: denial.status, body: toAuthorizationHttpFailure(denial) } });
+              }
+            }
+
+            // Weekly staffing requirements are organisation-wide in the current model and Owner-only.
+            // Any manager request reaching this point with requirements is rejected above.
+          }
+
+          // Apply team defaults (Owner only, validated above)
+          if (hasTeamDefaults && typeof teamDefaults === 'object') {
             const has = (k: string) => Object.prototype.hasOwnProperty.call(teamDefaults, k);
             const asNullableNum = (v: any) => (v === null ? null : Number(v));
             const targetDays = asNullableNum((teamDefaults as any).defaultTargetWorkingDays);
             const maxDays = asNullableNum((teamDefaults as any).defaultMaxWorkingDays);
             const hoursLimit = asNullableNum((teamDefaults as any).defaultWeeklyHoursLimit);
             const minRest = asNullableNum((teamDefaults as any).defaultMinRestHours);
-            await trx
-              .updateTable('teams')
-              .set({
-                ...(has('defaultTargetWorkingDays') && (targetDays === null || (Number.isInteger(targetDays) && targetDays >= 1 && targetDays <= 7))
-                  ? { default_target_working_days: targetDays }
-                  : {}),
-                ...(has('defaultMaxWorkingDays') && (maxDays === null || (Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 7))
-                  ? { default_max_working_days: maxDays }
-                  : {}),
-                ...(has('defaultWeeklyHoursLimit') && (hoursLimit === null || (Number.isFinite(hoursLimit) && hoursLimit >= 1 && hoursLimit <= 168))
-                  ? { default_weekly_hours_limit: hoursLimit }
-                  : {}),
-                ...(has('defaultMinRestHours') && (minRest === null || (Number.isFinite(minRest) && minRest >= 0 && minRest <= 24))
-                  ? { default_min_rest_hours: minRest }
-                  : {}),
-                updated_at: new Date(),
-              })
-              .where('id', '=', teamId)
-              .execute();
-          }
-
-          if (Array.isArray(memberLimits)) {
-            for (const ml of memberLimits) {
-              if (!ml?.userId) continue;
-              await trx
-                .updateTable('team_memberships')
-                .set({
-                  ...(ml.targetWorkingDays !== undefined ? { target_working_days: ml.targetWorkingDays } : {}),
-                  ...(ml.maxWorkingDays !== undefined ? { max_working_days: ml.maxWorkingDays } : {}),
-                  ...(ml.targetWeeklyHours !== undefined ? { target_weekly_hours: ml.targetWeeklyHours } : {}),
-                  ...(ml.maxWeeklyHours !== undefined ? { max_weekly_hours: ml.maxWeeklyHours } : {}),
-                  updated_at: new Date(),
-                })
-                .where('team_id', '=', teamId)
-                .where('user_id', '=', String(ml.userId))
-                .execute();
+            const sets: string[] = [];
+            const vals: any[] = [];
+            let idx = 1;
+            if (has('defaultTargetWorkingDays') && (targetDays === null || (Number.isInteger(targetDays) && targetDays >= 1 && targetDays <= 7))) { sets.push(`default_target_working_days = $${idx++}`); vals.push(targetDays); }
+            if (has('defaultMaxWorkingDays') && (maxDays === null || (Number.isInteger(maxDays) && maxDays >= 1 && maxDays <= 7))) { sets.push(`default_max_working_days = $${idx++}`); vals.push(maxDays); }
+            if (has('defaultWeeklyHoursLimit') && (hoursLimit === null || (Number.isFinite(hoursLimit) && hoursLimit >= 1 && hoursLimit <= 168))) { sets.push(`default_weekly_hours_limit = $${idx++}`); vals.push(hoursLimit); }
+            if (has('defaultMinRestHours') && (minRest === null || (Number.isFinite(minRest) && minRest >= 0 && minRest <= 24))) { sets.push(`default_min_rest_hours = $${idx++}`); vals.push(minRest); }
+            if (sets.length > 0) {
+              sets.push(`updated_at = NOW()`);
+              vals.push(teamId);
+              await client.query(`UPDATE teams SET ${sets.join(', ')} WHERE id = $${idx}`, vals);
             }
           }
-        });
 
-        await withTenantPgClient(teamId, async (client) => {
+          // Apply member limits
+          for (const ml of normalizedMemberLimits) {
+            const sets: string[] = [];
+            const vals: any[] = [];
+            let idx = 1;
+            if (ml.targetWorkingDays !== undefined) { sets.push(`target_working_days = $${idx++}`); vals.push(ml.targetWorkingDays); }
+            if (ml.maxWorkingDays !== undefined) { sets.push(`max_working_days = $${idx++}`); vals.push(ml.maxWorkingDays); }
+            if (ml.targetWeeklyHours !== undefined) { sets.push(`target_weekly_hours = $${idx++}`); vals.push(ml.targetWeeklyHours); }
+            if (ml.maxWeeklyHours !== undefined) { sets.push(`max_weekly_hours = $${idx++}`); vals.push(ml.maxWeeklyHours); }
+            if (sets.length === 0) continue;
+            sets.push(`updated_at = NOW()`);
+            vals.push(teamId, ml.userId);
+            const upd = await client.query(
+              `UPDATE team_memberships SET ${sets.join(', ')} WHERE team_id = $${idx++} AND user_id = $${idx} RETURNING user_id`,
+              vals
+            );
+            if ((upd.rowCount ?? 0) === 0) {
+              throw Object.assign(new Error('AUTHZ_FAIL'), {
+                authz: { ok: false, status: 403, body: { error: 'Target member does not belong to the requested organisation.', code: 'RESOURCE_ORG_MISMATCH' } },
+              });
+            }
+          }
+
+          // Apply staffing requirements in the SAME transaction (atomicity fix).
           for (const item of normalizedReqs) {
             await client.query(
               `INSERT INTO weekly_staffing_requirements
-                 (id, team_id, week_start, day_of_week, shift_window, required_count, department, updated_by, updated_at)
-               VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, NOW())
+                 (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, updated_by, updated_at)
+               VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, NOW())
                ON CONFLICT (team_id, week_start, day_of_week, shift_window, department) DO UPDATE
                SET required_count = EXCLUDED.required_count,
                    updated_by = EXCLUDED.updated_by,
@@ -591,17 +883,22 @@ export function registerScheduleBuilderRoutes(
                 item.shiftWindow,
                 item.requiredCount,
                 item.department || 'ALL',
+                (item as any).branch || null,
                 req.user!.id,
               ]
             );
           }
         });
         await markUserWrite(req.user!.id);
-      } catch {
-        if (!isInMemoryFallbackAllowed()) {
-          res.status(503).json({ error: 'Database unavailable.' });
+      } catch (err: any) {
+        if (err?.authz) {
+          res.status(err.authz.status || 403).json(err.authz.body);
           return;
         }
+        // DB failure - fail closed, no in-memory success fallback.
+        console.error('PUT schedule-builder/requirements failed:', err?.message || err);
+        res.status(503).json({ error: 'Database unavailable.', code: 'DB_UNAVAILABLE' });
+        return;
       }
 
       if (normalizedReqs.length > 0) {
@@ -622,15 +919,12 @@ export function registerScheduleBuilderRoutes(
     authenticate,
     enforceTenantIsolation,
     requireActiveWorkspace,
+    deps.requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER'], requiredPermissions: ['SCHED.PUBLISH'] }),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
-      const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
-      if (roleChk.dbUnavailable) {
-        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
-        return;
-      }
-      if (!roleChk.allowed) {
-        res.status(403).json({ error: 'Only Organization Owners and Managers can publish schedules.' });
+      const actor = (req as any).orgScope as WorkplaceScope | undefined;
+      if (!actor) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.', code: 'DB_UNAVAILABLE' });
         return;
       }
 
@@ -646,82 +940,132 @@ export function registerScheduleBuilderRoutes(
 
       const weekEndExclusive = addDaysIso(weekStart, 7);
       const explicitIds = Array.isArray(shiftIds) && shiftIds.length > 0
-        ? shiftIds.map((x) => String(x))
+        ? Array.from(new Set(shiftIds.map((x) => String(x).trim()).filter(Boolean)))
         : null;
 
       let publishedRows: Array<{ id: string; userId: string | null; roleRequired: string; startTime: string }> = [];
 
       try {
-        await withTenantTransaction(teamId, async (trx) => {
-          let query = trx
-            .updateTable('shifts')
-            .set({ status: 'PUBLISHED', updated_at: new Date() })
-            .where('team_id', '=', teamId)
-            .where('status', '=', 'DRAFT')
-            .where('start_time', '>=', new Date(`${weekStart}T00:00:00Z`))
-            .where('start_time', '<', new Date(`${weekEndExclusive}T00:00:00Z`));
+        await withTenantPgClient(teamId, async (client) => {
+          const authz = await authorizeProtectedMutationInTx(client, teamId, req.user!.id, {
+            allowedRoles: ['OWNER', 'MANAGER'],
+            requiredPermissions: ['SCHED.PUBLISH'],
+          });
+          if (!authz.ok) throw Object.assign(new Error('AUTHZ_FAIL'), { authz });
 
+          // Resolve affected draft shifts in same tx and lock rows.
+          let affectedRes;
           if (explicitIds) {
-            query = query.where('id', 'in', explicitIds);
+            affectedRes = await client.query(
+              `SELECT id, team_id, user_id, role_required, start_time, status, branch
+               FROM shifts
+               WHERE team_id = $1
+                 AND id = ANY($2::text[])
+                 AND start_time >= $3::timestamptz
+                 AND start_time < $4::timestamptz
+               FOR UPDATE`,
+              [teamId, explicitIds, `${weekStart}T00:00:00Z`, `${weekEndExclusive}T00:00:00Z`]
+            );
+            // Every explicitly requested ID must exist, belong to org, be in week, be DRAFT, and be in scope.
+            const byId = new Map<string, any>((affectedRes.rows || []).map((r: any) => [String(r.id), r]));
+            for (const id of explicitIds) {
+              const row = byId.get(id);
+              if (!row) {
+                throw Object.assign(new Error('AUTHZ_FAIL'), {
+                  authz: { ok: false, status: 404, body: { error: 'One or more selected shifts could not be found in the requested organisation/week.', code: 'SHIFT_NOT_FOUND' } },
+                });
+              }
+              if (String(row.team_id) !== teamId) {
+                throw Object.assign(new Error('AUTHZ_FAIL'), {
+                  authz: { ok: false, status: 403, body: { error: 'Resource does not belong to the requested organisation.', code: 'RESOURCE_ORG_MISMATCH' } },
+                });
+              }
+              if (String(row.status).toUpperCase() !== 'DRAFT') {
+                throw Object.assign(new Error('AUTHZ_FAIL'), {
+                  authz: { ok: false, status: 409, body: { error: 'One or more selected shifts are no longer eligible for publishing.', code: 'SHIFT_NOT_ELIGIBLE' } },
+                });
+              }
+              const denial = assertBranchAccess(authz.scope, row.branch, { resourceLabel: 'shift' });
+              if (denial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: denial.status, body: toAuthorizationHttpFailure(denial) } });
+            }
+          } else {
+            affectedRes = await client.query(
+              `SELECT id, team_id, user_id, role_required, start_time, status, branch
+               FROM shifts
+               WHERE team_id = $1
+                 AND status = 'DRAFT'
+                 AND start_time >= $2::timestamptz
+                 AND start_time < $3::timestamptz
+               FOR UPDATE`,
+              [teamId, `${weekStart}T00:00:00Z`, `${weekEndExclusive}T00:00:00Z`]
+            );
+            for (const row of affectedRes.rows || []) {
+              const denial = assertBranchAccess(authz.scope, row.branch, { resourceLabel: 'shift' });
+              if (denial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: denial.status, body: toAuthorizationHttpFailure(denial) } });
+            }
           }
 
-          const updated = await query
-            .returning(['id', 'user_id', 'role_required', 'start_time'])
-            .execute();
+          const affectedRows = (affectedRes.rows || []).filter((r: any) => String(r.status).toUpperCase() === 'DRAFT');
+          // No partial publish: if explicit IDs were requested, affectedRows must match all of them.
+          if (explicitIds && affectedRows.length !== explicitIds.length) {
+            throw Object.assign(new Error('AUTHZ_FAIL'), {
+              authz: { ok: false, status: 409, body: { error: 'One or more selected shifts are no longer eligible for publishing.', code: 'SHIFT_NOT_ELIGIBLE' } },
+            });
+          }
 
-          publishedRows = updated.map((u) => ({
-            id: u.id,
-            userId: u.user_id,
-            roleRequired: u.role_required,
-            startTime: new Date(u.start_time).toISOString(),
-          }));
+          if (affectedRows.length > 0) {
+            const ids = affectedRows.map((r: any) => String(r.id));
+            const upd = await client.query(
+              `UPDATE shifts
+               SET status = 'PUBLISHED', updated_at = NOW()
+               WHERE team_id = $1 AND id = ANY($2::text[]) AND status = 'DRAFT'
+               RETURNING id, user_id, role_required, start_time`,
+              [teamId, ids]
+            );
+            publishedRows = (upd.rows || []).map((u: any) => ({
+              id: String(u.id),
+              userId: u.user_id ? String(u.user_id) : null,
+              roleRequired: String(u.role_required || ''),
+              startTime: new Date(u.start_time).toISOString(),
+            }));
+            if (publishedRows.length !== ids.length) {
+              throw Object.assign(new Error('AUTHZ_FAIL'), {
+                authz: { ok: false, status: 409, body: { error: 'Schedule publish could not be completed atomically because shift state changed.', code: 'SHIFT_NOT_ELIGIBLE' } },
+              });
+            }
+          } else {
+            publishedRows = [];
+          }
 
           const idempKey = `sched_pub_${weekStart}_${publishedRows.length}_${Date.now()}`;
-          await trx
-            .insertInto('activity_feed')
-            .values({
-              id: crypto.randomUUID(),
-              team_id: teamId,
-              actor_id: req.user!.id,
-              type: 'SCHEDULE_PUBLISHED',
-              visibility: 'ALL',
-              idempotency_key: idempKey,
-              details: {
+          await client.query(
+            `INSERT INTO activity_feed (id, team_id, actor_id, type, visibility, idempotency_key, details)
+             VALUES ($1, $2, $3, 'SCHEDULE_PUBLISHED', 'ALL', $4, $5::jsonb)`,
+            [
+              crypto.randomUUID(),
+              teamId,
+              req.user!.id,
+              idempKey,
+              JSON.stringify({
                 weekStart,
                 publishedCount: publishedRows.length,
                 message: `Weekly schedule for week starting ${weekStart} published (${publishedRows.length} shift${publishedRows.length === 1 ? '' : 's'})`,
-              } as any,
-            })
-            .execute();
+              }),
+            ]
+          );
         });
         await markUserWrite(req.user!.id);
-      } catch {
-        if (!isInMemoryFallbackAllowed()) {
-          res.status(503).json({ error: 'Database unavailable.' });
+      } catch (err: any) {
+        if (err?.authz) {
+          res.status(err.authz.status || 403).json(err.authz.body);
           return;
         }
+        console.error('POST schedule-builder/publish failed:', err?.message || err);
+        res.status(503).json({ error: 'Database unavailable.', code: 'DB_UNAVAILABLE' });
+        return;
       }
 
-      // Sync offline shifts map cleanly
-      const startMs = new Date(`${weekStart}T00:00:00Z`).getTime();
-      const endMs = new Date(`${weekEndExclusive}T00:00:00Z`).getTime();
-      const memShifts = deps.inMemoryShiftsByTeam.get(teamId) || [];
-      let memPublishedCount = 0;
-      deps.inMemoryShiftsByTeam.set(
-        teamId,
-        memShifts.map((s) => {
-          const t = new Date(s.startTime).getTime();
-          const inWeek = t >= startMs && t < endMs;
-          const matchesFilter = !explicitIds || explicitIds.includes(s.id);
-          if (inWeek && matchesFilter && s.status === 'DRAFT') {
-            memPublishedCount++;
-            return { ...s, status: 'PUBLISHED' };
-          }
-          return s;
-        })
-      );
-
-      // Push notification to employees assigned to newly published shifts
+      // Push notification to employees assigned to newly published shifts (post-commit).
       const notifiedUsers = new Set<string>();
       for (const r of publishedRows) {
         if (r.userId && !notifiedUsers.has(r.userId)) {
@@ -735,15 +1079,14 @@ export function registerScheduleBuilderRoutes(
               eventType: 'SHIFT_PUBLISHED',
               data: { weekStart, shiftId: r.id },
             })
-            .catch(() => { });
+            .catch(() => {});
         }
       }
 
-      const finalCount = publishedRows.length > 0 ? publishedRows.length : memPublishedCount;
       res.json({
         success: true,
         weekStart,
-        publishedCount: finalCount,
+        publishedCount: publishedRows.length,
       });
     }
   );
@@ -758,15 +1101,12 @@ export function registerScheduleBuilderRoutes(
     authenticate,
     enforceTenantIsolation,
     requireActiveWorkspace,
+    deps.requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER'], requiredPermissions: ['SCHED.SHIFTS.CREATE'] }),
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
-      const roleChk = await ensureManagerRole(teamId, req.user!.id, req.user!.role, deps);
-      if (roleChk.dbUnavailable) {
-        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.' });
-        return;
-      }
-      if (!roleChk.allowed) {
-        res.status(403).json({ error: 'Only Organization Owners and Managers can copy weekly schedules.' });
+      const actor = (req as any).orgScope as WorkplaceScope | undefined;
+      if (!actor) {
+        res.status(503).json({ error: 'Database unavailable while verifying schedule builder access.', code: 'DB_UNAVAILABLE' });
         return;
       }
 
@@ -789,69 +1129,67 @@ export function registerScheduleBuilderRoutes(
       const insertedShifts: any[] = [];
 
       try {
-        const pool = await getDbClientForRead(req.user!.id);
-        const srcRes = await withTenantPgClient(
-          teamId,
-          (client) =>
-            client.query(
-              `SELECT user_id, invited_email, role_required, department, branch, location,
-                      rotation_pattern, notes, start_time, end_time, status
-               FROM shifts
-               WHERE team_id = $1 AND start_time >= $2::timestamptz AND start_time < $3::timestamptz
-               ORDER BY start_time ASC`,
-              [teamId, `${prevWeekStart}T00:00:00Z`, `${prevEndExclusive}T00:00:00Z`]
-            ),
-          pool
-        );
+        await withTenantPgClient(teamId, async (client) => {
+          const authz = await authorizeProtectedMutationInTx(client, teamId, req.user!.id, {
+            allowedRoles: ['OWNER', 'MANAGER'],
+            requiredPermissions: ['SCHED.SHIFTS.CREATE'],
+          });
+          if (!authz.ok) throw Object.assign(new Error('AUTHZ_FAIL'), { authz });
 
-        await withTenantTransaction(teamId, async (trx) => {
-          const sourceList =
-            srcRes.rows.length > 0
-              ? srcRes.rows
-              : (deps.inMemoryShiftsByTeam.get(teamId) || []).filter((ms) => {
-                  const t = new Date(ms.startTime).getTime();
-                  return (
-                    t >= new Date(`${prevWeekStart}T00:00:00Z`).getTime() &&
-                    t < new Date(`${prevEndExclusive}T00:00:00Z`).getTime()
-                  );
-                }).map((ms) => ({
-                  user_id: ms.assignedUserId || ms.userId || null,
-                  invited_email: ms.invitedEmail || null,
-                  role_required: ms.roleRequired,
-                  department: ms.department || 'General',
-                  branch: ms.branch || null,
-                  location: ms.location || null,
-                  rotation_pattern: ms.rotationPattern || 'Standard',
-                  notes: ms.notes || null,
-                  start_time: ms.startTime,
-                  end_time: ms.endTime,
-                  status: ms.status,
-                }));
+          const srcRes = await client.query(
+            `SELECT id, team_id, user_id, invited_email, role_required, department, branch, location,
+                    rotation_pattern, notes, start_time, end_time, status
+             FROM shifts
+             WHERE team_id = $1 AND start_time >= $2::timestamptz AND start_time < $3::timestamptz
+             ORDER BY start_time ASC`,
+            [teamId, `${prevWeekStart}T00:00:00Z`, `${prevEndExclusive}T00:00:00Z`]
+          );
 
+          const sourceList = srcRes.rows || [];
+          // Verify every source shift is in-org and within actor workplace authority.
+          for (const src of sourceList) {
+            if (String(src.team_id) !== teamId) {
+              throw Object.assign(new Error('AUTHZ_FAIL'), {
+                authz: { ok: false, status: 403, body: { error: 'Resource does not belong to the requested organisation.', code: 'RESOURCE_ORG_MISMATCH' } },
+              });
+            }
+            const denial = assertBranchAccess(authz.scope, src.branch, { resourceLabel: 'source shift' });
+            if (denial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: denial.status, body: toAuthorizationHttpFailure(denial) } });
+          }
+
+          // Insert copies only after all source shifts are authorized (atomic, no partial copy).
           for (const src of sourceList) {
             const newId = crypto.randomUUID();
             const newStart = new Date(new Date(src.start_time).getTime() + deltaMs);
             const newEnd = new Date(new Date(src.end_time).getTime() + deltaMs);
-            const nextStatus = src.status === 'OPEN' || !src.user_id ? 'OPEN' : 'DRAFT';
-            await trx
-              .insertInto('shifts')
-              .values({
-                id: newId,
-                team_id: teamId,
-                user_id: src.user_id || null,
-                invited_email: src.invited_email || null,
-                role_required: src.role_required,
-                department: src.department,
-                branch: src.branch || null,
-                location: src.location || null,
-                rotation_pattern: src.rotation_pattern,
-                notes: src.notes || null,
-                start_time: newStart,
-                end_time: newEnd,
-                status: nextStatus,
-                updated_at: new Date(),
-              })
-              .execute();
+            const nextStatus = String(src.status).toUpperCase() === 'OPEN' || !src.user_id ? 'OPEN' : 'DRAFT';
+
+            // Target branch is preserved from source; verify it remains within scope (defense in depth).
+            const targetBranch = src.branch ? String(src.branch).trim() : null;
+            const targetDenial = assertBranchAccess(authz.scope, targetBranch, { resourceLabel: 'target shift workplace' });
+            if (targetDenial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: targetDenial.status, body: toAuthorizationHttpFailure(targetDenial) } });
+
+            await client.query(
+              `INSERT INTO shifts
+                 (id, team_id, user_id, invited_email, role_required, department, branch, location, rotation_pattern, notes, start_time, end_time, status, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW())`,
+              [
+                newId,
+                teamId,
+                src.user_id || null,
+                src.invited_email || null,
+                src.role_required,
+                src.department,
+                targetBranch,
+                src.location || null,
+                src.rotation_pattern,
+                src.notes || null,
+                newStart.toISOString(),
+                newEnd.toISOString(),
+                nextStatus,
+              ]
+            );
+
             insertedShifts.push({
               id: newId,
               teamId,
@@ -859,7 +1197,7 @@ export function registerScheduleBuilderRoutes(
               invitedEmail: src.invited_email || undefined,
               roleRequired: src.role_required,
               department: src.department,
-              branch: src.branch || undefined,
+              branch: targetBranch || undefined,
               location: src.location || undefined,
               rotationPattern: src.rotation_pattern,
               notes: src.notes || undefined,
@@ -870,16 +1208,14 @@ export function registerScheduleBuilderRoutes(
           }
         });
         await markUserWrite(req.user!.id);
-      } catch {
-        if (!isInMemoryFallbackAllowed()) {
-          res.status(503).json({ error: 'Database unavailable.' });
+      } catch (err: any) {
+        if (err?.authz) {
+          res.status(err.authz.status || 403).json(err.authz.body);
           return;
         }
-      }
-
-      if (insertedShifts.length > 0) {
-        const memExisting = deps.inMemoryShiftsByTeam.get(teamId) || [];
-        deps.inMemoryShiftsByTeam.set(teamId, [...insertedShifts, ...memExisting]);
+        console.error('POST schedule-builder/copy-previous failed:', err?.message || err);
+        res.status(503).json({ error: 'Database unavailable.', code: 'DB_UNAVAILABLE' });
+        return;
       }
 
       res.status(201).json({
