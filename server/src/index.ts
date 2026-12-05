@@ -27,6 +27,14 @@ import {
 } from './modules/requests/requestRoutes.js';
 import { registerScheduleBuilderRoutes } from './modules/schedules/scheduleBuilderRoutes.js';
 import { registerWorkplaceRoutes } from './modules/workplaces/workplaceRoutes.js';
+import {
+  WorkplaceServiceError,
+  copyInvitationWorkplacesToMembershipInTx,
+  resolveInvitationWorkplacesInput,
+  resolveWorkplaceInput,
+  setMemberWorkplaceRelationships,
+  syncInvitationWorkplacesInTx,
+} from './modules/workplaces/workplaceService.js';
 import { registerReconciliationRoutes } from './modules/workplaces/reconciliationRoutes.js';
 import { registerAuditRoutes } from './modules/audit/auditRoutes.js';
 import { startAuditExportWorkerLoop } from './modules/audit/auditExportService.js';
@@ -284,6 +292,11 @@ const inMemoryInvitationsByTeam = new Map<
     role: 'MANAGER' | 'STAFF';
     assignedBranch?: string;
     authorizedBranches?: string[];
+    workplaces?: {
+      primaryWorkplaceId: string | null;
+      additionalWorkplaceIds: string[];
+      managerScopeWorkplaceIds: string[];
+    };
     companyStaffId?: string | null;
     status: 'PENDING' | 'ACCEPTED' | 'CANCELLED' | 'EXPIRED';
     expiresAt: Date;
@@ -1240,6 +1253,11 @@ async function findPendingInvitesByEmail(email: string) {
     role: 'MANAGER' | 'STAFF';
     assignedBranch?: string;
     authorizedBranches?: string[];
+    workplaces?: {
+      primaryWorkplaceId: string | null;
+      additionalWorkplaceIds: string[];
+      managerScopeWorkplaceIds: string[];
+    };
     companyStaffId?: string | null;
   }[] = [];
 
@@ -1502,6 +1520,30 @@ async function insertAcceptedMembership(
     }
   }
 
+  let acceptedWorkplaceId: string | null = null;
+  let acceptedWorkplaceName: string | null = params.assignedBranch;
+  if (membershipId) {
+    try {
+      const copied = await copyInvitationWorkplacesToMembershipInTx(client, {
+        teamId: params.teamId,
+        invitationId: params.invitationId,
+        membershipId,
+        userId: params.userId,
+        role: params.role,
+        actorUserId: params.invitedBy ?? params.userId,
+        fallbackAssignedBranch: params.assignedBranch,
+        fallbackAuthorizedBranches: params.authorizedBranches,
+      });
+      acceptedWorkplaceId = copied.workplaceId;
+      acceptedWorkplaceName = copied.workplaceName ?? params.assignedBranch;
+    } catch (err) {
+      if (err instanceof WorkplaceServiceError) {
+        throw new InvitationAcceptanceError(err.status, err.code, err.message);
+      }
+      throw err;
+    }
+  }
+
   await recordAuditEvent(client, {
     teamId: params.teamId,
     eventType: 'INVITATION_ACCEPTED',
@@ -1511,7 +1553,8 @@ async function insertAcceptedMembership(
     actorRole: params.role,
     subjectUserId: params.userId,
     subjectMembershipId: membershipId ?? null,
-    workplaceName: params.assignedBranch,
+    workplaceId: acceptedWorkplaceId,
+    workplaceName: acceptedWorkplaceName,
     resourceType: 'team_invitation',
     resourceId: params.invitationId,
     outcome: 'SUCCESS',
@@ -1519,7 +1562,8 @@ async function insertAcceptedMembership(
     after: {
       status: 'ACCEPTED',
       role: params.role,
-      assignedBranch: params.assignedBranch,
+      workplaceId: acceptedWorkplaceId,
+      assignedBranch: acceptedWorkplaceName,
       authorizedBranches: params.authorizedBranches,
       managerPermissionsConfigured: configureManagerNow,
     },
@@ -3522,6 +3566,9 @@ const InviteSchema = z.object({
   mobile: z.string().optional(),
   assignedBranch: z.string().max(120).optional(),
   authorizedBranches: z.array(z.string().max(120)).optional(),
+  primaryWorkplaceId: z.string().min(1).max(36).nullable().optional(),
+  additionalWorkplaceIds: z.array(z.string().min(1).max(36)).optional(),
+  managerScopeWorkplaceIds: z.array(z.string().min(1).max(36)).optional(),
   companyStaffId: z.string().max(64).optional().nullable(),
   permissions: z.array(z.string().min(1)).optional(),
   requestedManagerPermissions: z.array(z.string().min(1)).optional(),
@@ -3584,18 +3631,34 @@ app.post('/api/teams/:teamId/invites', authenticate, enforceTenantIsolation, req
     configuredManagerInvite = true;
   }
 
-  const cleanAssignedBranch = parse.data.assignedBranch?.trim() || null;
-  const cleanAuthorizedBranches = normalizeAuthorizedBranches(cleanAssignedBranch, parse.data.authorizedBranches);
+  if (
+    parse.data.role === 'STAFF' &&
+    Array.isArray(parse.data.managerScopeWorkplaceIds) &&
+    parse.data.managerScopeWorkplaceIds.length > 0
+  ) {
+    res.status(400).json({
+      error: 'MANAGER_SCOPE workplace authority may only be assigned to MANAGER invitations.',
+      code: 'INVALID_MANAGER_SCOPE_ROLE',
+    });
+    return;
+  }
 
-  if (actorScope && !actorScope.isOrgWide) {
-    if (actorScope.authorizedBranches.length === 0 || cleanAuthorizedBranches.length === 0) {
+  let effectiveAssignedBranch = parse.data.assignedBranch?.trim() || null;
+  let effectiveAuthorizedBranches = normalizeAuthorizedBranches(effectiveAssignedBranch, parse.data.authorizedBranches);
+  const hasExplicitWorkplaceIds =
+    (parse.data.primaryWorkplaceId !== undefined && parse.data.primaryWorkplaceId !== null) ||
+    (Array.isArray(parse.data.additionalWorkplaceIds) && parse.data.additionalWorkplaceIds.length > 0) ||
+    (Array.isArray(parse.data.managerScopeWorkplaceIds) && parse.data.managerScopeWorkplaceIds.length > 0);
+
+  if (!hasExplicitWorkplaceIds && actorScope && !actorScope.isOrgWide) {
+    if (actorScope.authorizedBranches.length === 0 || effectiveAuthorizedBranches.length === 0) {
       res.status(403).json({
         error: 'Workplace scope could not be verified for this invitation.',
         code: 'WORKPLACE_SCOPE_UNVERIFIABLE',
       });
       return;
     }
-    if (cleanAuthorizedBranches.some((b) => !isBranchAllowedForScope(b, actorScope))) {
+    if (effectiveAuthorizedBranches.some((b) => !isBranchAllowedForScope(b, actorScope))) {
       res.status(403).json({
         error: 'Cannot invite members to workplaces outside your authorized branches.',
         code: 'WORKPLACE_FORBIDDEN',
@@ -3650,73 +3713,124 @@ app.post('/api/teams/:teamId/invites', authenticate, enforceTenantIsolation, req
     );
 
     const tokenHash = crypto.createHash('sha256').update(invite.rawToken).digest('hex');
+    let inviteWorkplaceSummary: {
+      primaryWorkplaceId: string | null;
+      additionalWorkplaceIds: string[];
+      managerScopeWorkplaceIds: string[];
+    } = {
+      primaryWorkplaceId: null,
+      additionalWorkplaceIds: [],
+      managerScopeWorkplaceIds: [],
+    };
 
     try {
-      await withTenantTransaction(teamId, async (trx) => {
-        await trx
-          .updateTable('team_invitations')
-          .set({ status: 'EXPIRED' })
-          .where('team_id', '=', teamId)
-          .where('status', '=', 'PENDING')
-          .where('expires_at', '<=', new Date())
-          .execute();
+      await withTenantPgClient(teamId, async (client) => {
+        const resolvedWps = await resolveInvitationWorkplacesInput(client, teamId, parse.data.role, {
+          primaryWorkplaceId: parse.data.primaryWorkplaceId,
+          additionalWorkplaceIds: parse.data.additionalWorkplaceIds,
+          managerScopeWorkplaceIds: parse.data.managerScopeWorkplaceIds,
+          assignedBranch: parse.data.assignedBranch,
+          authorizedBranches: parse.data.authorizedBranches,
+        });
 
-        await trx
-          .insertInto('team_invitations')
-          .values({
-            id: invite.inviteId,
-            team_id: teamId,
-            email: parse.data.email.trim(),
-            full_name: parse.data.fullName?.trim() || null,
-            skill_area: parse.data.skillArea?.trim() || null,
-            mobile: parse.data.mobile?.trim() || null,
-            invite_code: offlineTeam.inviteCode,
-            role: parse.data.role,
-            assigned_branch: cleanAssignedBranch,
-            authorized_branches: cleanAuthorizedBranches.length > 0 ? cleanAuthorizedBranches : null,
-            company_staff_id: cleanCompanyStaffId,
-            token_hash: tokenHash,
-            status: 'PENDING',
-            invited_by: req.user!.id,
-            requested_manager_permissions: configuredManagerInvite ? configuredPermissions : [],
-            manager_permissions_configured: configuredManagerInvite,
-            manager_permissions_configured_at: configuredManagerInvite ? new Date() : null,
-            manager_permissions_configured_by: configuredManagerInvite ? req.user!.id : null,
-            expires_at: invite.expiresAt,
-          })
-          .execute();
+        effectiveAssignedBranch = resolvedWps.legacyAssignedBranch;
+        effectiveAuthorizedBranches = resolvedWps.legacyAuthorizedBranches || [];
 
-        if (configuredManagerInvite && configuredPermissions.length > 0) {
-          await trx
-            .insertInto('invitation_permission_grants')
-            .values(
-              configuredPermissions.map((permissionId) => ({
-                id: crypto.randomUUID(),
-                team_id: teamId,
-                invitation_id: invite.inviteId,
-                permission_id: permissionId,
-                granted_by: req.user!.id,
-                updated_at: new Date(),
-              }))
-            )
-            .execute();
+        if (actorScope && !actorScope.isOrgWide) {
+          if (actorScope.authorizedBranches.length === 0 || effectiveAuthorizedBranches.length === 0) {
+            throw new WorkplaceServiceError(
+              403,
+              'WORKPLACE_SCOPE_UNVERIFIABLE',
+              'Workplace scope could not be verified for this invitation.'
+            );
+          }
+          if (effectiveAuthorizedBranches.some((b) => !isBranchAllowedForScope(b, actorScope))) {
+            throw new WorkplaceServiceError(
+              403,
+              'WORKPLACE_FORBIDDEN',
+              'Cannot invite members to workplaces outside your authorized branches.'
+            );
+          }
         }
 
-        await recordAuditEventInKysely(trx, {
+        await client.query(
+          `UPDATE team_invitations
+           SET status = 'EXPIRED'
+           WHERE team_id = $1 AND status = 'PENDING' AND expires_at <= NOW()`,
+          [teamId]
+        );
+
+        await client.query(
+          `INSERT INTO team_invitations
+             (id, team_id, email, full_name, skill_area, mobile, invite_code, role,
+              assigned_branch, authorized_branches, company_staff_id, token_hash, status,
+              invited_by, requested_manager_permissions, manager_permissions_configured,
+              manager_permissions_configured_at, manager_permissions_configured_by, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'PENDING', $13, $14, $15, $16, $17, $18)`,
+          [
+            invite.inviteId,
+            teamId,
+            parse.data.email.trim(),
+            parse.data.fullName?.trim() || null,
+            parse.data.skillArea?.trim() || null,
+            parse.data.mobile?.trim() || null,
+            offlineTeam.inviteCode,
+            parse.data.role,
+            effectiveAssignedBranch,
+            effectiveAuthorizedBranches.length > 0 ? effectiveAuthorizedBranches : null,
+            cleanCompanyStaffId,
+            tokenHash,
+            req.user!.id,
+            configuredManagerInvite ? configuredPermissions : [],
+            configuredManagerInvite,
+            configuredManagerInvite ? new Date() : null,
+            configuredManagerInvite ? req.user!.id : null,
+            invite.expiresAt,
+          ]
+        );
+
+        if (configuredManagerInvite && configuredPermissions.length > 0) {
+          for (const permissionId of configuredPermissions) {
+            await client.query(
+              `INSERT INTO invitation_permission_grants
+                 (id, team_id, invitation_id, permission_id, granted_by, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+              [crypto.randomUUID(), teamId, invite.inviteId, permissionId, req.user!.id]
+            );
+          }
+        }
+
+        await syncInvitationWorkplacesInTx(client, teamId, invite.inviteId, req.user!.id, resolvedWps);
+
+        inviteWorkplaceSummary = {
+          primaryWorkplaceId: resolvedWps.primaryWorkplace?.id ?? null,
+          additionalWorkplaceIds: resolvedWps.additionalWorkplaces.map((w) => w.id),
+          managerScopeWorkplaceIds: resolvedWps.managerScopeWorkplaces.map((w) => w.id),
+        };
+
+        const primaryAuditWorkplaceId =
+          resolvedWps.primaryWorkplace?.id ??
+          resolvedWps.managerScopeWorkplaces[0]?.id ??
+          resolvedWps.additionalWorkplaces[0]?.id ??
+          null;
+
+        await recordAuditEvent(client, {
           teamId,
           eventType: 'INVITATION_CREATED',
           visibility: 'ADMIN_ONLY',
           actorUserId: req.user!.id,
           actorMembershipId: (req as any).orgScope?.membershipId ?? null,
           actorRole: (req as any).orgScope?.role ?? req.user!.role,
-          workplaceName: cleanAssignedBranch,
+          workplaceId: primaryAuditWorkplaceId,
+          workplaceName: effectiveAssignedBranch,
           resourceType: 'team_invitation',
           resourceId: invite.inviteId,
           outcome: 'SUCCESS',
           after: {
             role: parse.data.role,
-            assignedBranch: cleanAssignedBranch,
-            authorizedBranches: cleanAuthorizedBranches.length > 0 ? cleanAuthorizedBranches : null,
+            assignedBranch: effectiveAssignedBranch,
+            authorizedBranches: effectiveAuthorizedBranches.length > 0 ? effectiveAuthorizedBranches : null,
+            workplaces: inviteWorkplaceSummary,
             managerPermissionsConfigured: configuredManagerInvite,
             status: 'PENDING',
           },
@@ -3729,10 +3843,25 @@ app.post('/api/teams/:teamId/invites', authenticate, enforceTenantIsolation, req
         });
       });
     } catch (dbErr: any) {
+      if (dbErr instanceof WorkplaceServiceError) {
+        res.status(dbErr.status).json({
+          error: dbErr.message,
+          code: dbErr.code,
+          ...(dbErr.details ? { details: dbErr.details } : {}),
+        });
+        return;
+      }
       if (dbErr?.code === '23505') {
         res.status(409).json({
           error: dbErr.message || 'Company Staff ID is already assigned or reserved in this organization.',
           code: 'DUPLICATE_COMPANY_STAFF_ID',
+        });
+        return;
+      }
+      if (dbErr?.code === '23514' || dbErr?.code === '23503') {
+        res.status(400).json({
+          error: dbErr.message || 'Invalid invitation workplace assignment.',
+          code: 'WORKPLACE_CONSTRAINT_VIOLATION',
         });
         return;
       }
@@ -3755,8 +3884,9 @@ app.post('/api/teams/:teamId/invites', authenticate, enforceTenantIsolation, req
         skillArea: parse.data.skillArea?.trim() || (parse.data.role === 'MANAGER' ? 'Schedule Coordinator' : 'Staff Member'),
         mobile: parse.data.mobile?.trim(),
         role: parse.data.role,
-        ...(cleanAssignedBranch ? { assignedBranch: cleanAssignedBranch } : {}),
-        ...(cleanAuthorizedBranches.length > 0 ? { authorizedBranches: cleanAuthorizedBranches } : {}),
+        ...(effectiveAssignedBranch ? { assignedBranch: effectiveAssignedBranch } : {}),
+        ...(effectiveAuthorizedBranches.length > 0 ? { authorizedBranches: effectiveAuthorizedBranches } : {}),
+        workplaces: inviteWorkplaceSummary,
         companyStaffId: cleanCompanyStaffId,
         status: 'PENDING',
         expiresAt: invite.expiresAt,
@@ -3794,6 +3924,9 @@ app.post('/api/teams/:teamId/invites', authenticate, enforceTenantIsolation, req
       rawToken: invite.rawToken,
       inviteCode: offlineTeam.inviteCode,
       companyStaffId: cleanCompanyStaffId,
+      assignedBranch: effectiveAssignedBranch,
+      authorizedBranches: effectiveAuthorizedBranches,
+      workplaces: inviteWorkplaceSummary,
       managerPermissionsConfigured: configuredManagerInvite,
       requestedManagerPermissions: configuredManagerInvite ? configuredPermissions : [],
       deepLink: invite.deepLink,
@@ -4444,6 +4577,9 @@ app.patch(
 const UpdateMemberWorkplaceSchema = z.object({
   assignedBranch: z.string().max(120).nullable().optional(),
   authorizedBranches: z.array(z.string().max(120)).nullable().optional(),
+  primaryWorkplaceId: z.string().min(1).max(36).nullable().optional(),
+  additionalWorkplaceIds: z.array(z.string().min(1).max(36)).optional(),
+  managerScopeWorkplaceIds: z.array(z.string().min(1).max(36)).optional(),
 });
 
 app.patch(
@@ -4459,8 +4595,12 @@ app.patch(
       return;
     }
     const { teamId, userId } = req.params;
-    const assignedBranch = parse.data.assignedBranch?.trim() || null;
-    const normalizedBranches = normalizeAuthorizedBranches(assignedBranch, parse.data.authorizedBranches);
+    let assignedBranch = parse.data.assignedBranch?.trim() || null;
+    let normalizedBranches = normalizeAuthorizedBranches(assignedBranch, parse.data.authorizedBranches);
+    const hasExplicitIds =
+      parse.data.primaryWorkplaceId !== undefined ||
+      parse.data.additionalWorkplaceIds !== undefined ||
+      parse.data.managerScopeWorkplaceIds !== undefined;
 
     try {
       await withTenantPgClient(teamId, async (client) => {
@@ -4470,16 +4610,156 @@ app.patch(
         if (!actorAuth.ok) {
           throw Object.assign(new Error('AUTHZ_FAIL'), { authz: actorAuth });
         }
-        await client.query(
-          `UPDATE team_memberships
-           SET assigned_branch = $1, authorized_branches = $2, updated_at = NOW()
-           WHERE team_id = $3 AND user_id = $4`,
-          [assignedBranch, normalizedBranches.length > 0 ? normalizedBranches : null, teamId, userId]
+
+        const targetMemRes = await client.query<{
+          id: string;
+          role: string;
+          membership_status: string;
+          assigned_branch: string | null;
+          authorized_branches: string[] | null;
+        }>(
+          `SELECT id, role, membership_status, assigned_branch, authorized_branches
+           FROM team_memberships
+           WHERE team_id = $1 AND user_id = $2
+           FOR UPDATE`,
+          [teamId, userId]
         );
+        if ((targetMemRes.rowCount ?? 0) === 0 || String(targetMemRes.rows[0].membership_status).toUpperCase() === 'REJECTED') {
+          throw new WorkplaceServiceError(404, 'MEMBER_NOT_FOUND', 'Organisation membership not found.');
+        }
+
+        const targetMem = targetMemRes.rows[0];
+        const targetRole = String(targetMem.role).toUpperCase();
+
+        if (hasExplicitIds) {
+          const updatedSummary = await setMemberWorkplaceRelationships(client, teamId, userId, req.user!.id, {
+            ...(parse.data.primaryWorkplaceId !== undefined ? { primaryWorkplaceId: parse.data.primaryWorkplaceId } : {}),
+            ...(parse.data.additionalWorkplaceIds !== undefined ? { additionalWorkplaceIds: parse.data.additionalWorkplaceIds } : {}),
+            ...(parse.data.managerScopeWorkplaceIds !== undefined ? { managerScopeWorkplaceIds: parse.data.managerScopeWorkplaceIds } : {}),
+            actorRole: 'OWNER',
+          });
+          if (targetRole === 'OWNER') {
+            assignedBranch = null;
+            normalizedBranches = [];
+          } else if (targetRole === 'MANAGER') {
+            normalizedBranches = updatedSummary.managerScopeWorkplaces.map((w) => w.name);
+            assignedBranch = normalizedBranches[0] ?? null;
+          } else {
+            assignedBranch = updatedSummary.primaryWorkplace?.name ?? updatedSummary.additionalAuthorizedWorkplaces[0]?.name ?? null;
+            normalizedBranches = normalizeAuthorizedBranches(
+              assignedBranch,
+              updatedSummary.additionalAuthorizedWorkplaces.map((w) => w.name)
+            );
+          }
+          return;
+        }
+
+        // Legacy branch payload path
+        if (targetRole === 'OWNER') {
+          // Never convert an Owner's organisation-wide authority into workplace-limited authority.
+          assignedBranch = null;
+          normalizedBranches = [];
+          return;
+        }
+
+        const resolvedWps = await resolveInvitationWorkplacesInput(client, teamId, targetRole, {
+          assignedBranch,
+          authorizedBranches: parse.data.authorizedBranches,
+        });
+
+        const hasCanonicalResolved =
+          resolvedWps.primaryWorkplace !== null ||
+          resolvedWps.additionalWorkplaces.length > 0 ||
+          resolvedWps.managerScopeWorkplaces.length > 0;
+        const clearingAll = !assignedBranch && (!parse.data.authorizedBranches || parse.data.authorizedBranches.length === 0);
+
+        if (hasCanonicalResolved || clearingAll) {
+          if (targetRole === 'MANAGER') {
+            await setMemberWorkplaceRelationships(client, teamId, userId, req.user!.id, {
+              managerScopeWorkplaceIds: resolvedWps.managerScopeWorkplaces.map((w) => w.id),
+              actorRole: 'OWNER',
+            });
+          } else {
+            await setMemberWorkplaceRelationships(client, teamId, userId, req.user!.id, {
+              primaryWorkplaceId: resolvedWps.primaryWorkplace?.id ?? null,
+              additionalWorkplaceIds: resolvedWps.additionalWorkplaces.map((w) => w.id),
+              actorRole: 'OWNER',
+            });
+          }
+          // Preserve any additional unmapped legacy branch names if the caller sent a mixed set.
+          const finalBranches = resolvedWps.legacyAuthorizedBranches || [];
+          assignedBranch = resolvedWps.legacyAssignedBranch;
+          normalizedBranches = finalBranches;
+          await client.query(
+            `UPDATE team_memberships
+             SET assigned_branch = $1, authorized_branches = $2, updated_at = NOW()
+             WHERE team_id = $3 AND id = $4`,
+            [assignedBranch, normalizedBranches.length > 0 ? normalizedBranches : null, teamId, targetMem.id]
+          );
+        } else {
+          // Pure legacy org with no matching canonical workplaces rows yet: preserve legacy update + audit.
+          const prevBranches = normalizeAuthorizedBranches(targetMem.assigned_branch, targetMem.authorized_branches);
+          assignedBranch = resolvedWps.legacyAssignedBranch;
+          normalizedBranches = resolvedWps.legacyAuthorizedBranches || [];
+          await client.query(
+            `UPDATE team_memberships
+             SET assigned_branch = $1, authorized_branches = $2, updated_at = NOW()
+             WHERE team_id = $3 AND id = $4`,
+            [assignedBranch, normalizedBranches.length > 0 ? normalizedBranches : null, teamId, targetMem.id]
+          );
+
+          const prevLower = new Set(prevBranches.map((b) => b.toLowerCase()));
+          const nextLower = new Set(normalizedBranches.map((b) => b.toLowerCase()));
+          for (const b of normalizedBranches) {
+            if (!prevLower.has(b.toLowerCase())) {
+              await recordAuditEvent(client, {
+                teamId,
+                eventType: 'WORKPLACE_ACCESS_GRANTED',
+                visibility: 'PERSONAL_AND_ADMIN',
+                actorUserId: req.user!.id,
+                actorRole: 'OWNER',
+                subjectUserId: userId,
+                subjectMembershipId: targetMem.id,
+                workplaceName: b,
+                resourceType: 'team_membership',
+                resourceId: targetMem.id,
+                outcome: 'SUCCESS',
+                after: { branch: b, assignedBranch, authorizedBranches: normalizedBranches },
+              });
+            }
+          }
+          for (const b of prevBranches) {
+            if (!nextLower.has(b.toLowerCase())) {
+              await recordAuditEvent(client, {
+                teamId,
+                eventType: 'WORKPLACE_ACCESS_REVOKED',
+                visibility: 'PERSONAL_AND_ADMIN',
+                actorUserId: req.user!.id,
+                actorRole: 'OWNER',
+                subjectUserId: userId,
+                subjectMembershipId: targetMem.id,
+                workplaceName: b,
+                resourceType: 'team_membership',
+                resourceId: targetMem.id,
+                outcome: 'SUCCESS',
+                before: { branch: b },
+                after: { assignedBranch, authorizedBranches: normalizedBranches },
+              });
+            }
+          }
+        }
       });
     } catch (err: any) {
       if (err?.message === 'AUTHZ_FAIL' && err?.authz) {
         res.status(err.authz.status).json(err.authz.body);
+        return;
+      }
+      if (err instanceof WorkplaceServiceError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          ...(err.details ? { details: err.details } : {}),
+        });
         return;
       }
       if (!isInMemoryFallbackAllowed()) {
@@ -4676,6 +4956,9 @@ const ReviewMemberSchema = z.object({
   assignedBranch: z.string().trim().min(1).max(120).nullable().optional(),
   additionalWorkplaces: z.array(z.string().trim().min(1).max(120)).optional(),
   authorizedBranches: z.array(z.string().trim().min(1).max(120)).nullable().optional(),
+  primaryWorkplaceId: z.string().trim().min(1).max(36).optional(),
+  additionalWorkplaceIds: z.array(z.string().trim().min(1).max(36)).optional(),
+  managerScopeWorkplaceIds: z.array(z.string().trim().min(1).max(36)).optional(),
   department: z.string().trim().min(1).max(120).optional(),
   role: z.enum(['STAFF', 'MANAGER', 'OWNER']).optional(),
   position: z.string().trim().min(1).max(120).optional(),
@@ -4693,14 +4976,18 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
   const emailHint = parse.data.email?.trim().toLowerCase();
   const newStatus = parse.data.decision === 'APPROVE' ? 'ACTIVE' : 'REJECTED';
 
-  const primaryWorkplace = (parse.data.primaryWorkplace ?? parse.data.assignedBranch ?? '').trim();
+  let primaryWorkplace = (parse.data.primaryWorkplace ?? parse.data.assignedBranch ?? '').trim();
   const additionalWorkplaces = [
     ...(parse.data.additionalWorkplaces ?? []),
     ...(Array.isArray(parse.data.authorizedBranches) ? parse.data.authorizedBranches : []),
   ];
-  const normalizedWorkplaces = primaryWorkplace
+  let normalizedWorkplaces = primaryWorkplace
     ? normalizeAuthorizedBranches(primaryWorkplace, additionalWorkplaces)
     : [];
+  const hasExplicitWorkplaceIds =
+    Boolean(parse.data.primaryWorkplaceId) ||
+    (Array.isArray(parse.data.additionalWorkplaceIds) && parse.data.additionalWorkplaceIds.length > 0) ||
+    (Array.isArray(parse.data.managerScopeWorkplaceIds) && parse.data.managerScopeWorkplaceIds.length > 0);
   const cleanDepartment = (parse.data.department ?? '').trim();
   const approvedRole = parse.data.role;
   const cleanPosition = (parse.data.position ?? '').trim();
@@ -4710,7 +4997,13 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
   if (parse.data.decision === 'APPROVE') {
     const missingFields: string[] = [];
     if (parse.data.relationshipConfirmed !== true) missingFields.push('relationshipConfirmed');
-    if (!primaryWorkplace) missingFields.push('primaryWorkplace');
+    const hasWorkplaceProvision =
+      Boolean(primaryWorkplace) ||
+      Boolean(parse.data.primaryWorkplaceId) ||
+      (approvedRole === 'MANAGER' &&
+        Array.isArray(parse.data.managerScopeWorkplaceIds) &&
+        parse.data.managerScopeWorkplaceIds.length > 0);
+    if (!hasWorkplaceProvision) missingFields.push('primaryWorkplace');
     if (!cleanDepartment) missingFields.push('department');
     if (!approvedRole) missingFields.push('role');
     if (!cleanPosition) missingFields.push('position');
@@ -4740,7 +5033,7 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
       return;
     }
 
-    if (actorScope && !actorScope.isOrgWide) {
+    if (!hasExplicitWorkplaceIds && actorScope && !actorScope.isOrgWide) {
       if (actorScope.authorizedBranches.length === 0 || normalizedWorkplaces.length === 0) {
         res.status(403).json({
           error: 'Workplace scope could not be verified for this approval.',
@@ -4780,6 +5073,7 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
       if (!actorAuth.ok) {
         throw Object.assign(new Error('AUTHZ_FAIL'), { authz: actorAuth });
       }
+      let resolvedApproveWps: Awaited<ReturnType<typeof resolveInvitationWorkplacesInput>> | null = null;
       if (parse.data.decision === 'APPROVE') {
         if (approvedRole === 'MANAGER' && actorAuth.scope.role !== 'OWNER') {
           throw Object.assign(new Error('REVIEW_FAIL'), {
@@ -4787,6 +5081,16 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
             reviewBody: { error: 'Only an organisation Owner can approve a member into a Manager role.', code: 'ROLE_FORBIDDEN' },
           });
         }
+        resolvedApproveWps = await resolveInvitationWorkplacesInput(client, teamId, approvedRole!, {
+          primaryWorkplaceId: parse.data.primaryWorkplaceId,
+          additionalWorkplaceIds: parse.data.additionalWorkplaceIds,
+          managerScopeWorkplaceIds: parse.data.managerScopeWorkplaceIds,
+          assignedBranch: primaryWorkplace || null,
+          authorizedBranches: additionalWorkplaces,
+        });
+        primaryWorkplace = resolvedApproveWps.legacyAssignedBranch || primaryWorkplace;
+        normalizedWorkplaces = resolvedApproveWps.legacyAuthorizedBranches || normalizedWorkplaces;
+
         if (!actorAuth.scope.isOrgWide) {
           if (actorAuth.scope.authorizedBranches.length === 0 || normalizedWorkplaces.length === 0) {
             throw Object.assign(new Error('REVIEW_FAIL'), {
@@ -4883,8 +5187,8 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
             teamId,
             lockedMem.id,
             approvedRole,
-            primaryWorkplace,
-            normalizedWorkplaces,
+            primaryWorkplace || null,
+            normalizedWorkplaces.length > 0 ? normalizedWorkplaces : null,
             cleanDepartment,
             cleanPosition,
             cleanRelationshipType,
@@ -4893,6 +5197,33 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
           ]
         );
         approvedMembershipId = updated.rows[0]?.id;
+
+        if (
+          approvedMembershipId &&
+          resolvedApproveWps &&
+          (resolvedApproveWps.primaryWorkplace ||
+            resolvedApproveWps.additionalWorkplaces.length > 0 ||
+            resolvedApproveWps.managerScopeWorkplaces.length > 0)
+        ) {
+          await setMemberWorkplaceRelationships(client, teamId, targetUserId, req.user!.id, {
+            ...(resolvedApproveWps.primaryWorkplace ? { primaryWorkplaceId: resolvedApproveWps.primaryWorkplace.id } : {}),
+            ...(resolvedApproveWps.additionalWorkplaces.length > 0
+              ? { additionalWorkplaceIds: resolvedApproveWps.additionalWorkplaces.map((w) => w.id) }
+              : {}),
+            ...(resolvedApproveWps.managerScopeWorkplaces.length > 0
+              ? { managerScopeWorkplaceIds: resolvedApproveWps.managerScopeWorkplaces.map((w) => w.id) }
+              : {}),
+            actorRole: actorAuth.scope.role === 'MANAGER' ? 'MANAGER' : 'OWNER',
+          });
+          if (normalizedWorkplaces.length > 0) {
+            await client.query(
+              `UPDATE team_memberships
+               SET assigned_branch = $1, authorized_branches = $2, updated_at = NOW()
+               WHERE team_id = $3 AND id = $4`,
+              [primaryWorkplace || null, normalizedWorkplaces, teamId, approvedMembershipId]
+            );
+          }
+        }
 
         if (approvedRole === 'MANAGER' && approvedMembershipId) {
           await client.query(
@@ -4942,6 +5273,14 @@ app.post('/api/teams/:teamId/members/:userId/review', authenticate, enforceTenan
     }
     if (err?.message === 'REVIEW_FAIL' && err?.reviewStatus) {
       res.status(err.reviewStatus).json(err.reviewBody);
+      return;
+    }
+    if (err instanceof WorkplaceServiceError) {
+      res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+        ...(err.details ? { details: err.details } : {}),
+      });
       return;
     }
     if (err.message?.includes('hard limit')) {
@@ -5140,6 +5479,7 @@ const CreateShiftRotationSchema = z.object({
   roleRequired: z.string().min(2),
   department: z.string().default('General'),
   branch: z.string().optional(),
+  workplaceId: z.string().min(1).max(36).nullable().optional(),
   location: z.string().optional(),
   startTime: z.string(),
   endTime: z.string(),
@@ -5318,7 +5658,7 @@ app.get('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requi
       teamId,
       (client) =>
         client.query(
-          `SELECT s.id, s.team_id as "teamId", s.role_required as "roleRequired", s.department, s.branch, s.location,
+          `SELECT s.id, s.team_id as "teamId", s.role_required as "roleRequired", s.department, s.branch, s.workplace_id as "workplaceId", s.location,
                   s.rotation_pattern as "rotationPattern", s.notes, s.start_time as "startTime", s.end_time as "endTime", s.status,
                   COALESCE(s.needs_coverage, false) as "needsCoverage",
                   COALESCE(s.conflict_flag, false) as "conflictFlag",
@@ -5395,7 +5735,7 @@ app.get('/api/teams/:teamId/shifts/upcoming', authenticate, enforceTenantIsolati
       teamId,
       (client) =>
         client.query(
-          `SELECT s.id, s.team_id as "teamId", s.role_required as "roleRequired", s.department, s.branch, s.location,
+          `SELECT s.id, s.team_id as "teamId", s.role_required as "roleRequired", s.department, s.branch, s.workplace_id as "workplaceId", s.location,
                   s.rotation_pattern as "rotationPattern", s.notes, s.start_time as "startTime", s.end_time as "endTime", s.status,
                   s.user_id as "assignedUserId", s.invited_email as "invitedEmail"
            FROM shifts s
@@ -5437,7 +5777,7 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
   const teamId = req.params.teamId;
   const teamName = getOrCreateOfflineTeam(teamId).name;
   const actorScope = (req as any).orgScope as any;
-  if (!actorScope || !isBranchAllowedForScope(parse.data.branch || null, actorScope)) {
+  if (!parse.data.workplaceId && (!actorScope || !isBranchAllowedForScope(parse.data.branch || null, actorScope))) {
     res.status(403).json({ error: 'Workplace access denied for this shift branch.', code: 'WORKPLACE_FORBIDDEN' });
     return;
   }
@@ -5464,17 +5804,18 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
     return;
   }
 
+  let assigneeScope: Awaited<ReturnType<typeof getMemberWorkplaceScope>> | null = null;
   if (resolved.assignedUserId) {
-    const scope = await getMemberWorkplaceScope(teamId, resolved.assignedUserId);
-    if (scope.dbUnavailable) {
+    assigneeScope = await getMemberWorkplaceScope(teamId, resolved.assignedUserId);
+    if (assigneeScope.dbUnavailable) {
       res.status(503).json({ error: 'Database unavailable while verifying assignee workplace access.' });
       return;
     }
-    if (!scope.exists || scope.membershipStatus !== 'ACTIVE') {
+    if (!assigneeScope.exists || assigneeScope.membershipStatus !== 'ACTIVE') {
       res.status(403).json({ error: 'Cannot assign shift to an employee outside this organization or with inactive membership.' });
       return;
     }
-    if (!isBranchAllowedForScope(parse.data.branch, scope)) {
+    if (!parse.data.workplaceId && !isBranchAllowedForScope(parse.data.branch, assigneeScope)) {
       res.status(403).json({
         error: `Employee is not authorized for workplace "${parse.data.branch}".`,
       });
@@ -5505,46 +5846,57 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
   }
 
   const shiftId = crypto.randomUUID();
-  const newShift = {
-    id: shiftId,
-    teamId,
-    teamName,
-    ...parse.data,
-    assignedUserId: resolved.assignedUserId,
-    userId: resolved.assignedUserId,
-    assignedMembershipId: resolved.assignedMembershipId,
-    rotaEmployeeId: resolved.rotaEmployeeId,
-    companyStaffId: resolved.companyStaffId ?? null,
-    invitedEmail: resolved.invitedEmail,
-    assignedStaffName: resolved.assignedStaffName || parse.data.assignedStaffName,
-    createdAt: new Date().toISOString(),
-  };
+  let effectiveWorkplaceId: string | null = parse.data.workplaceId?.trim() || null;
+  let effectiveBranch: string | null = parse.data.branch?.trim() || null;
 
   try {
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const dbUserId = resolved.assignedUserId && uuidRegex.test(resolved.assignedUserId) ? resolved.assignedUserId : null;
-    await withTenantTransaction(teamId, async (trx) => {
-      await trx
-        .insertInto('shifts')
-        .values({
-          id: shiftId,
-          team_id: teamId,
-          user_id: dbUserId,
-          invited_email: resolved.invitedEmail || null,
-          role_required: parse.data.roleRequired,
-          department: parse.data.department,
-          branch: parse.data.branch || null,
-          location: parse.data.location || null,
-          rotation_pattern: parse.data.rotationPattern,
-          notes: parse.data.notes || null,
-          start_time: new Date(parse.data.startTime),
-          end_time: new Date(parse.data.endTime),
-          status: parse.data.status,
-          updated_at: new Date(),
-        })
-        .execute();
+    await withTenantPgClient(teamId, async (client) => {
+      const resolvedWp = await resolveWorkplaceInput(
+        client,
+        teamId,
+        { workplaceId: parse.data.workplaceId, branch: parse.data.branch },
+        { requireActive: true }
+      );
+      effectiveWorkplaceId = resolvedWp.workplaceId;
+      effectiveBranch = resolvedWp.branchName;
 
-      await recordAuditEventInKysely(trx, {
+      if (!actorScope || !isBranchAllowedForScope(effectiveBranch, actorScope)) {
+        throw new WorkplaceServiceError(403, 'WORKPLACE_FORBIDDEN', 'Workplace access denied for this shift branch.');
+      }
+      if (assigneeScope && !isBranchAllowedForScope(effectiveBranch, assigneeScope)) {
+        throw new WorkplaceServiceError(
+          403,
+          'WORKPLACE_FORBIDDEN',
+          `Employee is not authorized for workplace "${effectiveBranch ?? ''}".`
+        );
+      }
+
+      await client.query(
+        `INSERT INTO shifts
+           (id, team_id, user_id, invited_email, role_required, department, branch, workplace_id,
+            location, rotation_pattern, notes, start_time, end_time, status, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())`,
+        [
+          shiftId,
+          teamId,
+          dbUserId,
+          resolved.invitedEmail || null,
+          parse.data.roleRequired,
+          parse.data.department,
+          effectiveBranch,
+          effectiveWorkplaceId,
+          parse.data.location || null,
+          parse.data.rotationPattern,
+          parse.data.notes || null,
+          new Date(parse.data.startTime),
+          new Date(parse.data.endTime),
+          parse.data.status,
+        ]
+      );
+
+      await recordAuditEvent(client, {
         teamId,
         eventType: dbUserId ? 'SHIFT_ASSIGNED' : 'SHIFT_CREATED',
         visibility: 'PERSONAL_AND_ADMIN',
@@ -5553,7 +5905,8 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
         actorRole: (req as any).orgScope?.role ?? req.user!.role,
         subjectUserId: dbUserId,
         subjectMembershipId: resolved.assignedMembershipId ?? null,
-        workplaceName: parse.data.branch || null,
+        workplaceId: effectiveWorkplaceId,
+        workplaceName: effectiveBranch,
         shiftId,
         resourceType: 'shift',
         resourceId: shiftId,
@@ -5562,7 +5915,8 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
           userId: dbUserId,
           roleRequired: parse.data.roleRequired,
           department: parse.data.department,
-          branch: parse.data.branch || null,
+          branch: effectiveBranch,
+          workplaceId: effectiveWorkplaceId,
           location: parse.data.location || null,
           startTime: new Date(parse.data.startTime).toISOString(),
           endTime: new Date(parse.data.endTime).toISOString(),
@@ -5575,6 +5929,14 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
     });
     await markUserWrite(req.user!.id);
   } catch (err: any) {
+    if (err instanceof WorkplaceServiceError) {
+      res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+        ...(err.details ? { details: err.details } : {}),
+      });
+      return;
+    }
     if (err?.httpStatus) {
       res.status(err.httpStatus).json({ error: err.message });
       return;
@@ -5588,6 +5950,23 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
       return;
     }
   }
+
+  const newShift = {
+    id: shiftId,
+    teamId,
+    teamName,
+    ...parse.data,
+    branch: effectiveBranch ?? undefined,
+    workplaceId: effectiveWorkplaceId,
+    assignedUserId: resolved.assignedUserId,
+    userId: resolved.assignedUserId,
+    assignedMembershipId: resolved.assignedMembershipId,
+    rotaEmployeeId: resolved.rotaEmployeeId,
+    companyStaffId: resolved.companyStaffId ?? null,
+    invitedEmail: resolved.invitedEmail,
+    assignedStaffName: resolved.assignedStaffName || parse.data.assignedStaffName,
+    createdAt: new Date().toISOString(),
+  };
 
   const existing = inMemoryShiftsByTeam.get(teamId) || [];
   inMemoryShiftsByTeam.set(teamId, [newShift, ...existing]);
@@ -5614,7 +5993,7 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
   if (existingBranch === undefined) { res.status(404).json({ error: 'Shift not found.' }); return; }
   if (actorScope) {
     if (!isBranchAllowedForScope(existingBranch, actorScope as any)) { res.status(403).json({ error: 'Workplace access denied for this shift.' }); return; }
-    if (updates.branch !== undefined && !isBranchAllowedForScope(updates.branch, actorScope as any)) { res.status(403).json({ error: 'Workplace access denied for target branch.' }); return; }
+    if (updates.branch !== undefined && updates.workplaceId === undefined && !isBranchAllowedForScope(updates.branch, actorScope as any)) { res.status(403).json({ error: 'Workplace access denied for target branch.' }); return; }
   }
   const explicitAssignedUserId = updates.assignedUserId;
   const clearingAssignee = updates.status === 'OPEN';
@@ -5640,20 +6019,23 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
     return;
   }
 
+  let assigneeScope: Awaited<ReturnType<typeof getMemberWorkplaceScope>> | null = null;
   if (resolved.assignedUserId) {
-    const scope = await getMemberWorkplaceScope(teamId, resolved.assignedUserId);
-    if (scope.dbUnavailable) {
+    assigneeScope = await getMemberWorkplaceScope(teamId, resolved.assignedUserId);
+    if (assigneeScope.dbUnavailable) {
       res.status(503).json({ error: 'Database unavailable while verifying assignee workplace access.' });
       return;
     }
-    if (!scope.exists || scope.membershipStatus !== 'ACTIVE') {
+    if (!assigneeScope.exists || assigneeScope.membershipStatus !== 'ACTIVE') {
       res.status(403).json({ error: 'Cannot assign shift to an employee outside this organization or with inactive membership.' });
       return;
     }
-    const effectiveBranch = updates.branch !== undefined ? updates.branch : existingBranch;
-    if (!isBranchAllowedForScope(effectiveBranch, scope)) {
-      res.status(403).json({ error: `Employee is not authorized for workplace "${effectiveBranch ?? ''}".` });
-      return;
+    if (updates.workplaceId === undefined) {
+      const effectiveBranch = updates.branch !== undefined ? updates.branch : existingBranch;
+      if (!isBranchAllowedForScope(effectiveBranch, assigneeScope)) {
+        res.status(403).json({ error: `Employee is not authorized for workplace "${effectiveBranch ?? ''}".` });
+        return;
+      }
     }
 
     let checkStart = updates.startTime as string | undefined;
@@ -5701,24 +6083,65 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
     }
   }
 
+  let updatedBranchResult: string | null | undefined = updates.branch;
+  let updatedWorkplaceIdResult: string | null | undefined = updates.workplaceId;
+
   try {
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const dbUserId = resolved.assignedUserId && uuidRegex.test(resolved.assignedUserId) ? resolved.assignedUserId : null;
     await withTenantPgClient(teamId, async (client) => {
       const beforeRes = await client.query(
-        `SELECT id, user_id, role_required, department, branch, location, status, notes, start_time, end_time
+        `SELECT id, user_id, role_required, department, branch, workplace_id, location, status, notes, start_time, end_time
          FROM shifts
          WHERE id = $1 AND team_id = $2
          FOR UPDATE`,
         [shiftId, teamId]
       );
       const prev = beforeRes.rows[0] || null;
+      if (!prev) {
+        throw new WorkplaceServiceError(404, 'SHIFT_NOT_FOUND', 'Shift not found.');
+      }
+
+      const changingWorkplace = updates.workplaceId !== undefined || updates.branch !== undefined;
+      let nextBranch: string | null = prev.branch ?? null;
+      let nextWorkplaceId: string | null = prev.workplace_id ?? null;
+
+      if (changingWorkplace) {
+        const resolvedWp = await resolveWorkplaceInput(
+          client,
+          teamId,
+          { workplaceId: updates.workplaceId, branch: updates.branch },
+          { requireActive: true }
+        );
+        nextBranch = resolvedWp.branchName;
+        nextWorkplaceId = resolvedWp.workplaceId;
+        if (actorScope && !isBranchAllowedForScope(nextBranch, actorScope as any)) {
+          throw new WorkplaceServiceError(403, 'WORKPLACE_FORBIDDEN', 'Workplace access denied for target branch.');
+        }
+        if (assigneeScope && !isBranchAllowedForScope(nextBranch, assigneeScope)) {
+          throw new WorkplaceServiceError(
+            403,
+            'WORKPLACE_FORBIDDEN',
+            `Employee is not authorized for workplace "${nextBranch ?? ''}".`
+          );
+        }
+      } else if (assigneeScope && !isBranchAllowedForScope(nextBranch, assigneeScope)) {
+        throw new WorkplaceServiceError(
+          403,
+          'WORKPLACE_FORBIDDEN',
+          `Employee is not authorized for workplace "${nextBranch ?? ''}".`
+        );
+      }
+
+      updatedBranchResult = nextBranch;
+      updatedWorkplaceIdResult = nextWorkplaceId;
 
       const upd = await client.query(
         `UPDATE shifts SET
           role_required = COALESCE($1, role_required),
           department = COALESCE($2, department),
-          branch = COALESCE($3, branch),
+          branch = $3,
+          workplace_id = $14,
           location = COALESCE($4, location),
           user_id = CASE WHEN $11::boolean THEN NULL ELSE COALESCE($5, user_id) END,
           invited_email = CASE WHEN $11::boolean THEN NULL ELSE COALESCE($6, invited_email) END,
@@ -5728,11 +6151,11 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
           end_time = COALESCE($13::timestamptz, end_time),
           updated_at = NOW()
          WHERE id = $9 AND team_id = $10
-         RETURNING id, user_id, role_required, department, branch, location, status, notes, start_time, end_time`,
+         RETURNING id, user_id, role_required, department, branch, workplace_id, location, status, notes, start_time, end_time`,
         [
           updates.roleRequired || null,
           updates.department || null,
-          updates.branch || null,
+          nextBranch,
           updates.location || null,
           dbUserId,
           resolved.invitedEmail || null,
@@ -5743,6 +6166,7 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
           clearingAssignee,
           updates.startTime || null,
           updates.endTime || null,
+          nextWorkplaceId,
         ]
       );
 
@@ -5768,6 +6192,7 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
           actorRole: (req as any).orgScope?.role ?? req.user!.role,
           subjectUserId: nextUserId ?? prevUserId,
           subjectMembershipId: resolved.assignedMembershipId ?? null,
+          workplaceId: next.workplace_id ?? prev.workplace_id ?? null,
           workplaceName: next.branch ?? prev.branch ?? null,
           shiftId,
           resourceType: 'shift',
@@ -5778,6 +6203,7 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
             roleRequired: prev.role_required,
             department: prev.department,
             branch: prev.branch ?? null,
+            workplaceId: prev.workplace_id ?? null,
             location: prev.location ?? null,
             status: prev.status,
             startTime: prev.start_time ? new Date(prev.start_time).toISOString() : null,
@@ -5788,6 +6214,7 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
             roleRequired: next.role_required,
             department: next.department,
             branch: next.branch ?? null,
+            workplaceId: next.workplace_id ?? null,
             location: next.location ?? null,
             status: next.status,
             startTime: next.start_time ? new Date(next.start_time).toISOString() : null,
@@ -5804,6 +6231,14 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
     });
     await markUserWrite(req.user!.id);
   } catch (err: any) {
+    if (err instanceof WorkplaceServiceError) {
+      res.status(err.status).json({
+        error: err.message,
+        code: err.code,
+        ...(err.details ? { details: err.details } : {}),
+      });
+      return;
+    }
     if (err?.httpStatus) {
       res.status(err.httpStatus).json({ error: err.message });
       return;
@@ -5820,6 +6255,8 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
 
   const mergedUpdates = {
     ...updates,
+    ...(updatedBranchResult !== undefined ? { branch: updatedBranchResult } : {}),
+    ...(updatedWorkplaceIdResult !== undefined ? { workplaceId: updatedWorkplaceIdResult } : {}),
     ...(clearingAssignee
       ? {
           assignedUserId: undefined,
@@ -5867,7 +6304,7 @@ app.delete('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsol
     await withTenantTransaction(teamId, async (trx) => {
       const prev = await trx
         .selectFrom('shifts')
-        .select(['id', 'user_id', 'role_required', 'department', 'branch', 'location', 'status', 'start_time', 'end_time'])
+        .select(['id', 'user_id', 'role_required', 'department', 'branch', 'workplace_id', 'location', 'status', 'start_time', 'end_time'])
         .where('id', '=', shiftId)
         .where('team_id', '=', teamId)
         .forUpdate()
@@ -5885,6 +6322,7 @@ app.delete('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsol
         actorMembershipId: (req as any).orgScope?.membershipId ?? null,
         actorRole: (req as any).orgScope?.role ?? req.user!.role,
         subjectUserId: prev.user_id ?? null,
+        workplaceId: prev.workplace_id ?? null,
         workplaceName: prev.branch ?? null,
         shiftId,
         resourceType: 'shift',
@@ -5895,6 +6333,7 @@ app.delete('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsol
           roleRequired: prev.role_required,
           department: prev.department,
           branch: prev.branch ?? null,
+          workplaceId: prev.workplace_id ?? null,
           location: prev.location ?? null,
           status: prev.status,
           startTime: prev.start_time ? new Date(prev.start_time).toISOString() : null,
@@ -7260,13 +7699,18 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
   }
 
   // 2) Load target shift authoritatively from DB when possible.
-  let targetShift: { id: string; teamId: string; status: string; branch: string | null; startTime: string; endTime: string; roleRequired: string; assignedUserId: string | null; userId: string | null } | null = null;
+  let targetShift: { id: string; teamId: string; status: string; branch: string | null; workplaceId: string | null; workplaceStatus: string | null; startTime: string; endTime: string; roleRequired: string; assignedUserId: string | null; userId: string | null } | null = null;
   try {
     const dbShift = await withTenantPgClient(cleanTeamId, (client) =>
       client.query(
-        `SELECT id, team_id as "teamId", status, branch, start_time as "startTime", end_time as "endTime",
-                role_required as "roleRequired", user_id as "userId"
-         FROM shifts WHERE id = $1 AND team_id = $2 LIMIT 1`,
+        `SELECT s.id, s.team_id as "teamId", s.status, s.branch, s.workplace_id as "workplaceId",
+                w.status as "workplaceStatus",
+                s.start_time as "startTime", s.end_time as "endTime",
+                s.role_required as "roleRequired", s.user_id as "userId"
+         FROM shifts s
+         LEFT JOIN workplaces w ON w.id = s.workplace_id AND w.team_id = s.team_id
+         WHERE s.id = $1 AND s.team_id = $2
+         LIMIT 1`,
         [shiftId, cleanTeamId]
       )
     );
@@ -7277,6 +7721,8 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
         teamId: r.teamId,
         status: r.status,
         branch: r.branch ?? null,
+        workplaceId: r.workplaceId ?? null,
+        workplaceStatus: r.workplaceStatus ?? null,
         startTime: new Date(r.startTime).toISOString(),
         endTime: new Date(r.endTime).toISOString(),
         roleRequired: r.roleRequired,
@@ -7298,6 +7744,8 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
         teamId: cleanTeamId,
         status: mem.status,
         branch: mem.branch ?? null,
+        workplaceId: mem.workplaceId ?? null,
+        workplaceStatus: null,
         startTime: mem.startTime,
         endTime: mem.endTime,
         roleRequired: mem.roleRequired,
@@ -7313,6 +7761,10 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
   }
   if (targetShift.status !== 'OPEN' || targetShift.assignedUserId) {
     res.status(409).json({ error: 'This shift is no longer available to claim.', code: 'SHIFT_NOT_OPEN' });
+    return;
+  }
+  if (targetShift.workplaceId && targetShift.workplaceStatus && String(targetShift.workplaceStatus).toUpperCase() !== 'ACTIVE') {
+    res.status(409).json({ error: 'Cannot claim an open shift at an inactive workplace.', code: 'WORKPLACE_INACTIVE' });
     return;
   }
 
@@ -7483,15 +7935,30 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
     }
   }
 
-  // 7) Atomic claim transaction: conditional UPDATE ... RETURNING + activity insert.
-  let claimedRow: { id: string; startTime: string; endTime: string; branch: string | null } | null = null;
+  // 7) Atomic claim transaction: verify workplace active + conditional UPDATE ... RETURNING + activity + audit insert.
+  let claimedRow: { id: string; startTime: string; endTime: string; branch: string | null; workplaceId: string | null } | null = null;
   try {
     claimedRow = await withTenantPgClient(cleanTeamId, async (client) => {
+      const lockCheck = await client.query<{ workplace_id: string | null; workplace_status: string | null }>(
+        `SELECT s.workplace_id, w.status AS workplace_status
+         FROM shifts s
+         LEFT JOIN workplaces w ON w.id = s.workplace_id AND w.team_id = s.team_id
+         WHERE s.id = $1 AND s.team_id = $2
+         FOR UPDATE OF s`,
+        [shiftId, cleanTeamId]
+      );
+      if (
+        lockCheck.rows[0]?.workplace_id &&
+        String(lockCheck.rows[0]?.workplace_status || '').toUpperCase() !== 'ACTIVE'
+      ) {
+        throw new WorkplaceServiceError(409, 'WORKPLACE_INACTIVE', 'Cannot claim an open shift at an inactive workplace.');
+      }
+
       const upd = await client.query(
         `UPDATE shifts
          SET user_id = $1, status = 'PUBLISHED', updated_at = NOW()
          WHERE id = $2 AND team_id = $3 AND status = 'OPEN' AND user_id IS NULL
-         RETURNING id, start_time as "startTime", end_time as "endTime", branch`,
+         RETURNING id, start_time as "startTime", end_time as "endTime", branch, workplace_id as "workplaceId"`,
         [userId, shiftId, cleanTeamId]
       );
       if (upd.rowCount !== 1) {
@@ -7510,6 +7977,7 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
             message: `${claimerName} picked up an open shift`,
             shiftId,
             ...(upd.rows[0].branch ? { branch: upd.rows[0].branch } : {}),
+            ...(upd.rows[0].workplaceId ? { workplaceId: upd.rows[0].workplaceId } : {}),
           }),
         ]
       );
@@ -7522,6 +7990,7 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
         actorRole: claimerMembership?.role ?? req.user!.role,
         subjectUserId: userId,
         subjectMembershipId: claimerMembership?.membershipId ?? null,
+        workplaceId: upd.rows[0].workplaceId ?? null,
         workplaceName: upd.rows[0].branch ?? null,
         shiftId,
         resourceType: 'shift',
@@ -7534,6 +8003,7 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
           startTime: new Date(upd.rows[0].startTime).toISOString(),
           endTime: new Date(upd.rows[0].endTime).toISOString(),
           branch: upd.rows[0].branch ?? null,
+          workplaceId: upd.rows[0].workplaceId ?? null,
         },
         correlationId: (req.headers['x-correlation-id'] as string) || null,
         requestId: (req as any).requestId || null,
@@ -7544,10 +8014,15 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
         startTime: new Date(upd.rows[0].startTime).toISOString(),
         endTime: new Date(upd.rows[0].endTime).toISOString(),
         branch: upd.rows[0].branch ?? null,
+        workplaceId: upd.rows[0].workplaceId ?? null,
       };
     });
     await markUserWrite(userId);
   } catch (err: any) {
+    if (err instanceof WorkplaceServiceError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
     if (err?.code === 'SHIFT_NOT_OPEN') {
       res.status(409).json({ error: 'This shift is no longer available to claim.', code: 'SHIFT_NOT_OPEN' });
       return;

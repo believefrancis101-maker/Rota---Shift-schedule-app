@@ -144,6 +144,18 @@ describe('Stage 3.2.2 Legacy Reconciliation & Remediation (Disposable PG 16 Port
         .send({ name: 'Old Clinic' })
         .expect(201)
     ).body.workplace;
+    // Seed a pending invitation pointing at Old Clinic BEFORE it is deactivated (realistic stale pre-hardening state)
+    const staleInvite = await request(app)
+      .post(`/api/teams/${org.teamId}/invites`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({
+        email: `pend-${crypto.randomUUID().slice(0, 8)}@example.com`,
+        role: 'STAFF',
+        assignedBranch: 'Old Clinic',
+        authorizedBranches: ['Old Clinic'],
+      })
+      .expect(201);
+
     const rev = await request(app)
       .post(`/api/teams/${org.teamId}/workplaces/${oldClinic.id}/deactivation-reviews`)
       .set('Authorization', `Bearer ${org.token}`)
@@ -191,17 +203,15 @@ describe('Stage 3.2.2 Legacy Reconciliation & Remediation (Disposable PG 16 Port
       )
     );
 
-    // 3) Pending invitation with STALE_INACTIVE_TARGET and INVALID_LEGACY_VALUE
-    await request(app)
-      .post(`/api/teams/${org.teamId}/invites`)
-      .set('Authorization', `Bearer ${org.token}`)
-      .send({
-        email: `pend-${crypto.randomUUID().slice(0, 8)}@example.com`,
-        role: 'STAFF',
-        assignedBranch: 'Old Clinic',
-        authorizedBranches: ['Old Clinic', '   '],
-      })
-      .expect(201);
+    // 3) Pending invitation with STALE_INACTIVE_TARGET and INVALID_LEGACY_VALUE (direct pre-hardening blank value)
+    await withTenantPgClient(org.teamId, (client) =>
+      client.query(
+        `UPDATE team_invitations
+         SET authorized_branches = ARRAY['Old Clinic', '   ']
+         WHERE team_id = $1 AND id = $2`,
+        [org.teamId, staleInvite.body.inviteId]
+      )
+    );
 
     // 4) Shifts (unmapped + missing scope + invalid blank branch) and weekly_staffing_requirements (missing scope)
     const shiftUnmappedId = crypto.randomUUID();

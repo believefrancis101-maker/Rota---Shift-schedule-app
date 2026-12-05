@@ -297,11 +297,29 @@ describe('Stage 3.2.1 Workplace Core Implementation (Disposable PG 16 Port 5443)
       permissions: delegablePermissions,
     });
 
+    const mgrWithoutWorkplacesView = await inviteAndJoinMember({
+      ownerToken: org.token,
+      teamId: org.teamId,
+      role: 'MANAGER',
+      label: 's32-mgr-noview',
+      permissions: delegablePermissions.filter((p) => p !== 'ORG.WORKPLACES.VIEW'),
+    });
+
+    // Manager without ORG.WORKPLACES.VIEW is rejected on GET /workplaces
+    const noViewRes = await request(app)
+      .get(`/api/teams/${org.teamId}/workplaces`)
+      .set('Authorization', `Bearer ${mgrWithoutWorkplacesView.token}`);
+    expect(noViewRes.status).toBe(403);
+    expect(noViewRes.body.code).toBe('PERMISSION_REQUIRED');
+
     for (const actorToken of [staff.token, fullMgr.token]) {
+      // Stage 3.2 Phase 2 §9: scoped GET /workplaces returns only explicit assignments ([] when none, NEVER org-wide)
       const getRes = await request(app)
         .get(`/api/teams/${org.teamId}/workplaces`)
         .set('Authorization', `Bearer ${actorToken}`);
-      expect(getRes.status).toBe(403);
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.workplaces).toEqual([]);
+      expect(getRes.body.activeCount).toBe(0);
 
       const postRes = await request(app)
         .post(`/api/teams/${org.teamId}/workplaces`)
@@ -924,14 +942,16 @@ describe('Stage 3.2.1 Workplace Core Implementation (Disposable PG 16 Port 5443)
       })
       .expect(201);
 
-    const invWpId = crypto.randomUUID();
-    await withTenantPgClient(orgA.teamId, (client) =>
-      client.query(
-        `INSERT INTO invitation_workplaces (id, team_id, invitation_id, workplace_id, relationship_type, status)
-         VALUES ($1, $2, $3, $4, 'STAFF_PRIMARY', 'ACTIVE')`,
-        [invWpId, orgA.teamId, staffInv.body.inviteId, wpA1.id]
+    // Stage 3.2 Phase 2 dual-write automatically populated (staffInv, wpA1, STAFF_PRIMARY) from assignedBranch: 'Main Site'
+    const autoInvWp = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query<{ id: string }>(
+        `SELECT id FROM invitation_workplaces
+         WHERE team_id = $1 AND invitation_id = $2 AND workplace_id = $3 AND relationship_type = 'STAFF_PRIMARY' AND status = 'ACTIVE'`,
+        [orgA.teamId, staffInv.body.inviteId, wpA1.id]
       )
     );
+    expect(autoInvWp.rows).toHaveLength(1);
+    const invWpId = autoInvWp.rows[0].id;
 
     // Conflicting active STAFF_PRIMARY + STAFF_AUTHORIZED on invitation_workplaces rejected
     await expect(
@@ -1086,6 +1106,762 @@ describe('Stage 3.2.1 Workplace Core Implementation (Disposable PG 16 Port 5443)
       await freshPool?.end().catch(() => {});
       await adminPool.query(`DROP DATABASE IF EXISTS "${freshDbName}" WITH (FORCE)`).catch(() => {});
       await adminPool.end().catch(() => {});
+    }
+  });
+
+  it('9. Stage 3.2 Phase 2: dual-writes membership_workplaces <-> legacy branch columns, protects OWNER scope, and audits grants/revocations', async () => {
+    const org = await signupOwner('s32-p2-mem');
+    const ikeja = (
+      await request(app)
+        .post(`/api/teams/${org.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${org.token}`)
+        .send({ name: 'Ikeja Clinic' })
+        .expect(201)
+    ).body.workplace;
+    const lekki = (
+      await request(app)
+        .post(`/api/teams/${org.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${org.token}`)
+        .send({ name: 'Lekki Clinic' })
+        .expect(201)
+    ).body.workplace;
+    const surulere = (
+      await request(app)
+        .post(`/api/teams/${org.teamId}/workplaces`)
+        .set('Authorization', `Bearer ${org.token}`)
+        .send({ name: 'Surulere Clinic' })
+        .expect(201)
+    ).body.workplace;
+
+    const staff = await inviteAndJoinMember({
+      ownerToken: org.token,
+      teamId: org.teamId,
+      role: 'STAFF',
+      label: 's32-p2-staff',
+    });
+    const mgr = await inviteAndJoinMember({
+      ownerToken: org.token,
+      teamId: org.teamId,
+      role: 'MANAGER',
+      label: 's32-p2-mgr',
+      permissions: ['ORG.WORKPLACES.VIEW', 'SCHED.SHIFTS.VIEW'],
+    });
+
+    // 1) PUT /members/:id/workplaces for STAFF dual-writes team_memberships legacy columns + audit events
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${staff.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ primaryWorkplaceId: ikeja.id, additionalWorkplaceIds: [lekki.id] })
+      .expect(200);
+
+    const staffRow1 = await pool.query(
+      `SELECT assigned_branch, authorized_branches FROM team_memberships WHERE team_id = $1 AND user_id = $2`,
+      [org.teamId, staff.userId]
+    );
+    expect(staffRow1.rows[0].assigned_branch).toBe('Ikeja Clinic');
+    expect(staffRow1.rows[0].authorized_branches).toEqual(['Ikeja Clinic', 'Lekki Clinic']);
+
+    // 2) Legacy PATCH /members/:id/workplace dual-writes membership_workplaces + revokes old access
+    await request(app)
+      .patch(`/api/teams/${org.teamId}/members/${staff.userId}/workplace`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ assignedBranch: 'Surulere Clinic', authorizedBranches: ['Surulere Clinic'] })
+      .expect(200);
+
+    const staffWpsAfterPatch = await request(app)
+      .get(`/api/teams/${org.teamId}/members/${staff.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .expect(200);
+    expect(staffWpsAfterPatch.body.primaryWorkplace?.workplaceId).toBe(surulere.id);
+    expect(staffWpsAfterPatch.body.additionalAuthorizedWorkplaces).toHaveLength(0);
+
+    // 3) Manager STAFF_PRIMARY/STAFF_AUTHORIZED NEVER leaks into Manager's legacy branch authority!
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${mgr.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({
+        primaryWorkplaceId: ikeja.id,
+        additionalWorkplaceIds: [surulere.id],
+        managerScopeWorkplaceIds: [lekki.id],
+      })
+      .expect(200);
+
+    const mgrRow = await pool.query(
+      `SELECT assigned_branch, authorized_branches FROM team_memberships WHERE team_id = $1 AND user_id = $2`,
+      [org.teamId, mgr.userId]
+    );
+    expect(mgrRow.rows[0].assigned_branch).toBe('Lekki Clinic');
+    expect(mgrRow.rows[0].authorized_branches).toEqual(['Lekki Clinic']);
+
+    // 4) Owner org-wide authority is NEVER narrowed by workplace updates
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${org.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ primaryWorkplaceId: ikeja.id })
+      .expect(200);
+    const ownerRow = await pool.query(
+      `SELECT assigned_branch, authorized_branches FROM team_memberships WHERE team_id = $1 AND user_id = $2`,
+      [org.teamId, org.userId]
+    );
+    expect(ownerRow.rows[0].assigned_branch).toBeNull();
+    expect(ownerRow.rows[0].authorized_branches).toBeNull();
+
+    // 5) Join request review (PD-3.0-014) dual-writes membership_workplaces & legacy fields
+    const joinerEmail = `s32-joiner-${crypto.randomUUID().slice(0, 8)}@example.com`;
+    const joinSignup = await request(app)
+      .post('/api/auth/signup')
+      .send({
+        email: joinerEmail,
+        password: 'Password123!',
+        name: 'Pending Joiner',
+        accountType: 'WORKER',
+        inviteCode: org.inviteCode,
+      })
+      .expect(201);
+    const joinerUserId = joinSignup.body.user.id as string;
+
+    await request(app)
+      .post(`/api/teams/${org.teamId}/members/${joinerUserId}/review`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({
+        decision: 'APPROVE',
+        relationshipConfirmed: true,
+        primaryWorkplaceId: ikeja.id,
+        additionalWorkplaceIds: [lekki.id],
+        department: 'Nursing',
+        role: 'STAFF',
+        position: 'RN',
+      })
+      .expect(200);
+
+    const joinerWps = await request(app)
+      .get(`/api/teams/${org.teamId}/members/${joinerUserId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .expect(200);
+    expect(joinerWps.body.primaryWorkplace?.workplaceId).toBe(ikeja.id);
+    expect(joinerWps.body.additionalAuthorizedWorkplaces.map((w: any) => w.workplaceId)).toEqual([lekki.id]);
+
+    // 6) Verify canonical WORKPLACE_ACCESS_GRANTED and WORKPLACE_ACCESS_REVOKED audit events
+    const auditEvents = await withTenantPgClient(org.teamId, (client) =>
+      client.query(
+        `SELECT event_type, subject_user_id, workplace_id, workplace_name
+         FROM audit_events
+         WHERE team_id = $1 AND event_type IN ('WORKPLACE_ACCESS_GRANTED', 'WORKPLACE_ACCESS_REVOKED')`,
+        [org.teamId]
+      )
+    );
+    const grantedTypes = auditEvents.rows.filter((r: any) => r.event_type === 'WORKPLACE_ACCESS_GRANTED');
+    const revokedTypes = auditEvents.rows.filter((r: any) => r.event_type === 'WORKPLACE_ACCESS_REVOKED');
+    expect(grantedTypes.length).toBeGreaterThanOrEqual(5);
+    expect(revokedTypes.some((r: any) => r.subject_user_id === staff.userId && r.workplace_id === ikeja.id)).toBe(true);
+    expect(revokedTypes.some((r: any) => r.subject_user_id === staff.userId && r.workplace_id === lekki.id)).toBe(true);
+  });
+
+  it('10. Stage 3.2 Phase 2: enforces role-scoped GET /workplaces visibility (Owner all, Manager MANAGER_SCOPE only, Staff STAFF_* only)', async () => {
+    const org = await signupOwner('s32-p2-scope');
+    const wpA = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'Alpha Site' }).expect(201)
+    ).body.workplace;
+    const wpB = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'Beta Site' }).expect(201)
+    ).body.workplace;
+    const wpC = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'Gamma Site' }).expect(201)
+    ).body.workplace;
+
+    const staff = await inviteAndJoinMember({ ownerToken: org.token, teamId: org.teamId, role: 'STAFF', label: 'p2-vis-staff' });
+    const mgrWithView = await inviteAndJoinMember({
+      ownerToken: org.token,
+      teamId: org.teamId,
+      role: 'MANAGER',
+      label: 'p2-vis-mgr',
+      permissions: ['ORG.WORKPLACES.VIEW'],
+    });
+    const mgrNoView = await inviteAndJoinMember({
+      ownerToken: org.token,
+      teamId: org.teamId,
+      role: 'MANAGER',
+      label: 'p2-vis-mgr-noview',
+      permissions: ['SCHED.SHIFTS.VIEW'],
+    });
+
+    // Staff has STAFF_PRIMARY(wpA) + STAFF_AUTHORIZED(wpB)
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${staff.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ primaryWorkplaceId: wpA.id, additionalWorkplaceIds: [wpB.id] })
+      .expect(200);
+
+    // Manager has STAFF_PRIMARY(wpA) and MANAGER_SCOPE(wpC) -> GET /workplaces MUST show ONLY wpC!
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${mgrWithView.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ primaryWorkplaceId: wpA.id, managerScopeWorkplaceIds: [wpC.id] })
+      .expect(200);
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${mgrNoView.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ managerScopeWorkplaceIds: [wpC.id] })
+      .expect(200);
+
+    // Owner sees all 3 workplaces
+    const ownerRes = await request(app).get(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).expect(200);
+    expect(ownerRes.body.workplaces.map((w: any) => w.id).sort()).toEqual([wpA.id, wpB.id, wpC.id].sort());
+
+    // Manager with ORG.WORKPLACES.VIEW sees ONLY MANAGER_SCOPE (wpC), NOT wpA (their STAFF_PRIMARY) or wpB
+    const mgrRes = await request(app).get(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${mgrWithView.token}`).expect(200);
+    expect(mgrRes.body.workplaces.map((w: any) => w.id)).toEqual([wpC.id]);
+
+    // Manager without ORG.WORKPLACES.VIEW -> 403 PERMISSION_REQUIRED
+    const mgrDenied = await request(app).get(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${mgrNoView.token}`);
+    expect(mgrDenied.status).toBe(403);
+    expect(mgrDenied.body.code).toBe('PERMISSION_REQUIRED');
+
+    // Staff sees ONLY STAFF_PRIMARY + STAFF_AUTHORIZED (wpA, wpB), NOT wpC
+    const staffRes = await request(app).get(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${staff.token}`).expect(200);
+    expect(staffRes.body.workplaces.map((w: any) => w.id).sort()).toEqual([wpA.id, wpB.id].sort());
+  });
+
+  it('11. Stage 3.2 Phase 2: dual-writes invitation_workplaces on create & atomically copies to membership_workplaces on acceptance', async () => {
+    const orgA = await signupOwner('s32-p2-inv-a');
+    const orgB = await signupOwner('s32-p2-inv-b');
+
+    const wpNorth = (
+      await request(app).post(`/api/teams/${orgA.teamId}/workplaces`).set('Authorization', `Bearer ${orgA.token}`).send({ name: 'Ikeja North' }).expect(201)
+    ).body.workplace;
+    const wpSouth = (
+      await request(app).post(`/api/teams/${orgA.teamId}/workplaces`).set('Authorization', `Bearer ${orgA.token}`).send({ name: 'Ikeja South' }).expect(201)
+    ).body.workplace;
+    const wpRetiring = (
+      await request(app).post(`/api/teams/${orgA.teamId}/workplaces`).set('Authorization', `Bearer ${orgA.token}`).send({ name: 'Retiring Wing' }).expect(201)
+    ).body.workplace;
+    const wpB = (
+      await request(app).post(`/api/teams/${orgB.teamId}/workplaces`).set('Authorization', `Bearer ${orgB.token}`).send({ name: 'OrgB Site' }).expect(201)
+    ).body.workplace;
+
+    // Ambiguous legacy branch "Ikeja" matching both Ikeja North & Ikeja South -> 409 WORKPLACE_AMBIGUOUS
+    const ambigInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ email: 'ambig@example.com', role: 'STAFF', assignedBranch: 'Ikeja' });
+    expect(ambigInv.status).toBe(409);
+    expect(ambigInv.body.code).toBe('WORKPLACE_AMBIGUOUS');
+
+    // Cross-org workplace ID -> 404 WORKPLACE_NOT_FOUND
+    const crossInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ email: 'cross@example.com', role: 'STAFF', primaryWorkplaceId: wpB.id });
+    expect(crossInv.status).toBe(404);
+    expect(crossInv.body.code).toBe('WORKPLACE_NOT_FOUND');
+
+    // STAFF invite with managerScopeWorkplaceIds -> 400 INVALID_MANAGER_SCOPE_ROLE
+    const badRoleInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ email: 'badrole@example.com', role: 'STAFF', managerScopeWorkplaceIds: [wpNorth.id] });
+    expect(badRoleInv.status).toBe(400);
+    expect(badRoleInv.body.code).toBe('INVALID_MANAGER_SCOPE_ROLE');
+
+    // Create STAFF invite via canonical IDs -> writes invitation_workplaces + legacy columns
+    const staffEmail = `p2-inv-staff-${crypto.randomUUID().slice(0, 8)}@example.com`;
+    const staffInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({
+        email: staffEmail,
+        role: 'STAFF',
+        fullName: 'Invited Staff',
+        primaryWorkplaceId: wpNorth.id,
+        additionalWorkplaceIds: [wpSouth.id],
+      })
+      .expect(201);
+    expect(staffInv.body.assignedBranch).toBe('Ikeja North');
+    expect(staffInv.body.authorizedBranches).toEqual(['Ikeja North', 'Ikeja South']);
+
+    const invWpRows = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(
+        `SELECT workplace_id, relationship_type FROM invitation_workplaces WHERE team_id = $1 AND invitation_id = $2 ORDER BY relationship_type ASC`,
+        [orgA.teamId, staffInv.body.inviteId]
+      )
+    );
+    expect(invWpRows.rows).toEqual([
+      { workplace_id: wpSouth.id, relationship_type: 'STAFF_AUTHORIZED' },
+      { workplace_id: wpNorth.id, relationship_type: 'STAFF_PRIMARY' },
+    ]);
+
+    // Accept invite -> atomically copies to membership_workplaces + legacy sync + audit events
+    const acceptRes = await request(app)
+      .post('/api/auth/signup')
+      .send({
+        email: staffEmail,
+        password: 'Password123!',
+        name: 'Invited Staff',
+        accountType: 'WORKER',
+        inviteCode: staffInv.body.inviteCode,
+        inviteToken: staffInv.body.rawToken,
+      })
+      .expect(201);
+    const acceptedUserId = acceptRes.body.user.id as string;
+
+    const acceptedWps = await request(app)
+      .get(`/api/teams/${orgA.teamId}/members/${acceptedUserId}/workplaces`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .expect(200);
+    expect(acceptedWps.body.primaryWorkplace?.workplaceId).toBe(wpNorth.id);
+    expect(acceptedWps.body.additionalAuthorizedWorkplaces.map((w: any) => w.workplaceId)).toEqual([wpSouth.id]);
+
+    // Create invite for wpRetiring, then deactivate wpRetiring BEFORE acceptance -> acceptance rejected (409 WORKPLACE_INACTIVE)
+    const retiringEmail = `p2-inv-retiring-${crypto.randomUUID().slice(0, 8)}@example.com`;
+    const retiringInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ email: retiringEmail, role: 'STAFF', primaryWorkplaceId: wpRetiring.id })
+      .expect(201);
+
+    const rev = await request(app)
+      .post(`/api/teams/${orgA.teamId}/workplaces/${wpRetiring.id}/deactivation-reviews`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({})
+      .expect(201);
+    await request(app)
+      .post(`/api/teams/${orgA.teamId}/workplaces/${wpRetiring.id}/deactivation-reviews/${rev.body.review.id}/apply`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ idempotencyKey: `deact-retiring-${crypto.randomUUID()}` })
+      .expect(200);
+
+    // New invite to inactive workplace rejected
+    const inactiveInv = await request(app)
+      .post(`/api/teams/${orgA.teamId}/invites`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ email: 'inactive-target@example.com', role: 'STAFF', primaryWorkplaceId: wpRetiring.id });
+    expect(inactiveInv.status).toBe(409);
+    expect(inactiveInv.body.code).toBe('WORKPLACE_INACTIVE');
+
+    // Accepting previously created invite whose workplace is now INACTIVE -> rejected atomically
+    const acceptInactive = await request(app).post('/api/auth/signup').send({
+      email: retiringEmail,
+      password: 'Password123!',
+      name: 'Late Accepter',
+      accountType: 'WORKER',
+      inviteCode: retiringInv.body.inviteCode,
+      inviteToken: retiringInv.body.rawToken,
+    });
+    expect(acceptInactive.status).toBe(409);
+    expect(acceptInactive.body.code).toBe('WORKPLACE_INACTIVE');
+  });
+
+  it('12. Stage 3.2 Phase 2: dual-writes shifts (create, edit, copy, claim), rejects inactive/ambiguous/cross-org, and preserves rename history', async () => {
+    const orgA = await signupOwner('s32-p2-sh-a');
+    const orgB = await signupOwner('s32-p2-sh-b');
+
+    const wpMain = (
+      await request(app).post(`/api/teams/${orgA.teamId}/workplaces`).set('Authorization', `Bearer ${orgA.token}`).send({ name: 'Main Ward' }).expect(201)
+    ).body.workplace;
+    const wpEast = (
+      await request(app).post(`/api/teams/${orgA.teamId}/workplaces`).set('Authorization', `Bearer ${orgA.token}`).send({ name: 'East Ward' }).expect(201)
+    ).body.workplace;
+    const wpEastTwo = (
+      await request(app).post(`/api/teams/${orgA.teamId}/workplaces`).set('Authorization', `Bearer ${orgA.token}`).send({ name: 'East Wing' }).expect(201)
+    ).body.workplace;
+    expect(wpEastTwo.id).toBeTruthy();
+    const wpB = (
+      await request(app).post(`/api/teams/${orgB.teamId}/workplaces`).set('Authorization', `Bearer ${orgB.token}`).send({ name: 'Other Org Ward' }).expect(201)
+    ).body.workplace;
+
+    const staff = await inviteAndJoinMember({ ownerToken: orgA.token, teamId: orgA.teamId, role: 'STAFF', label: 'p2-sh-staff' });
+    await request(app)
+      .put(`/api/teams/${orgA.teamId}/members/${staff.userId}/workplaces`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ primaryWorkplaceId: wpMain.id, additionalWorkplaceIds: [wpEast.id] })
+      .expect(200);
+
+    const start1 = '2026-09-07T08:00:00.000Z';
+    const end1 = '2026-09-07T16:00:00.000Z';
+
+    // Reject cross-org workplaceId
+    const crossShift = await request(app)
+      .post(`/api/teams/${orgA.teamId}/shifts`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ roleRequired: 'Nurse', department: 'ER', workplaceId: wpB.id, startTime: start1, endTime: end1, status: 'OPEN' });
+    expect(crossShift.status).toBe(404);
+
+    // Reject ambiguous legacy branch "East" (matches East Ward & East Wing)
+    const ambigShift = await request(app)
+      .post(`/api/teams/${orgA.teamId}/shifts`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ roleRequired: 'Nurse', department: 'ER', branch: 'East', startTime: start1, endTime: end1, status: 'OPEN' });
+    expect(ambigShift.status).toBe(409);
+    expect(ambigShift.body.code).toBe('WORKPLACE_AMBIGUOUS');
+
+    // Reject branch/workplaceId mismatch
+    const mismatchShift = await request(app)
+      .post(`/api/teams/${orgA.teamId}/shifts`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ roleRequired: 'Nurse', department: 'ER', workplaceId: wpMain.id, branch: 'East Ward', startTime: start1, endTime: end1, status: 'OPEN' });
+    expect(mismatchShift.status).toBe(400);
+    expect(mismatchShift.body.code).toBe('WORKPLACE_BRANCH_MISMATCH');
+
+    // Create shift via canonical workplaceId -> sets both workplace_id & branch + audits both
+    const createById = await request(app)
+      .post(`/api/teams/${orgA.teamId}/shifts`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ roleRequired: 'Nurse', department: 'ER', workplaceId: wpMain.id, startTime: start1, endTime: end1, status: 'OPEN' })
+      .expect(201);
+    const shift1Id = createById.body.shift.id as string;
+    expect(createById.body.shift.workplaceId).toBe(wpMain.id);
+    expect(createById.body.shift.branch).toBe('Main Ward');
+
+    // Create shift via unambiguous legacy branch -> resolves and sets workplace_id too!
+    const createByBranch = await request(app)
+      .post(`/api/teams/${orgA.teamId}/shifts`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({
+        roleRequired: 'Nurse',
+        department: 'ER',
+        branch: 'East Ward',
+        startTime: '2026-09-08T08:00:00.000Z',
+        endTime: '2026-09-08T16:00:00.000Z',
+        status: 'OPEN',
+      })
+      .expect(201);
+    const shift2Id = createByBranch.body.shift.id as string;
+    expect(createByBranch.body.shift.workplaceId).toBe(wpEast.id);
+
+    // Edit non-workplace field preserves workplace_id & branch
+    await request(app)
+      .patch(`/api/teams/${orgA.teamId}/shifts/${shift2Id}`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ notes: 'Updated notes only' })
+      .expect(200);
+    const afterNotesRow = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(`SELECT workplace_id, branch FROM shifts WHERE id = $1`, [shift2Id])
+    );
+    expect(afterNotesRow.rows[0]).toEqual({ workplace_id: wpEast.id, branch: 'East Ward' });
+
+    // Edit workplace via workplaceId dual-writes both workplace_id & branch
+    await request(app)
+      .patch(`/api/teams/${orgA.teamId}/shifts/${shift2Id}`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ workplaceId: wpMain.id })
+      .expect(200);
+    const afterMoveRow = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(`SELECT workplace_id, branch FROM shifts WHERE id = $1`, [shift2Id])
+    );
+    expect(afterMoveRow.rows[0]).toEqual({ workplace_id: wpMain.id, branch: 'Main Ward' });
+
+    // Copy previous week carries workplace_id forward
+    const copyRes = await request(app)
+      .post(`/api/teams/${orgA.teamId}/schedule-builder/copy-previous`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ sourceWeekStart: '2026-09-07', targetWeekStart: '2026-09-14' })
+      .expect(201);
+    expect(copyRes.body.copiedCount).toBe(2);
+    expect(copyRes.body.shifts.every((s: any) => s.workplaceId === wpMain.id)).toBe(true);
+
+    // Rename wpMain -> historical shift still references wpMain.id & historical audit_events keep "Main Ward" snapshot!
+    await request(app)
+      .patch(`/api/teams/${orgA.teamId}/workplaces/${wpMain.id}`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({ name: 'Central Ward' })
+      .expect(200);
+
+    const histAudit = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(`SELECT workplace_id, workplace_name FROM audit_events WHERE team_id = $1 AND shift_id = $2 AND event_type = 'SHIFT_CREATED'`, [
+        orgA.teamId,
+        shift1Id,
+      ])
+    );
+    expect(histAudit.rows[0]).toEqual({ workplace_id: wpMain.id, workplace_name: 'Main Ward' });
+
+    // Staff's legacy assigned_branch stayed aligned with the renamed workplace so LEGACY_BRANCH claim still works for new shifts at Central Ward
+    const postRenameShift = await request(app)
+      .post(`/api/teams/${orgA.teamId}/shifts`)
+      .set('Authorization', `Bearer ${orgA.token}`)
+      .send({
+        roleRequired: 'Nurse',
+        department: 'ER',
+        workplaceId: wpMain.id,
+        startTime: '2026-09-21T08:00:00.000Z',
+        endTime: '2026-09-21T16:00:00.000Z',
+        status: 'OPEN',
+      })
+      .expect(201);
+    expect(postRenameShift.body.shift.branch).toBe('Central Ward');
+
+    const claimRes = await request(app)
+      .post(`/api/me/shifts/${postRenameShift.body.shift.id}/claim`)
+      .set('Authorization', `Bearer ${staff.token}`)
+      .send({ teamId: orgA.teamId })
+      .expect(200);
+    expect(claimRes.body.success).toBe(true);
+
+    const claimAudit = await withTenantPgClient(orgA.teamId, (client) =>
+      client.query(`SELECT workplace_id, workplace_name FROM audit_events WHERE team_id = $1 AND shift_id = $2 AND event_type = 'SHIFT_CLAIMED'`, [
+        orgA.teamId,
+        postRenameShift.body.shift.id,
+      ])
+    );
+    expect(claimAudit.rows[0]).toEqual({ workplace_id: wpMain.id, workplace_name: 'Central Ward' });
+  });
+
+  it('13. Stage 3.2 Phase 2: dual-writes workplace-scoped & org-default WSRs while keeping Owner-only writes and auditing updates', async () => {
+    const org = await signupOwner('s32-p2-wsr');
+    const wpA = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'WSR Clinic A' }).expect(201)
+    ).body.workplace;
+    const wpB = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'WSR Clinic B' }).expect(201)
+    ).body.workplace;
+
+    const mgr = await inviteAndJoinMember({
+      ownerToken: org.token,
+      teamId: org.teamId,
+      role: 'MANAGER',
+      label: 'p2-wsr-mgr',
+      permissions: ['SCHED.SHIFTS.EDIT', 'SCHED.SHIFTS.VIEW'],
+    });
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${mgr.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ managerScopeWorkplaceIds: [wpA.id] })
+      .expect(200);
+
+    const weekStart = '2026-10-05';
+
+    // Manager remains blocked from changing WSRs (Owner-only)
+    const mgrWsrRes = await request(app)
+      .put(`/api/teams/${org.teamId}/schedule-builder/requirements`)
+      .set('Authorization', `Bearer ${mgr.token}`)
+      .send({
+        weekStart,
+        requirements: [{ dayIndex: 0, shiftWindow: 'MORNING', requiredCount: 2, department: 'ER', workplaceId: wpA.id }],
+      });
+    expect(mgrWsrRes.status).toBe(403);
+    expect(mgrWsrRes.body.code).toBe('OWNER_ONLY');
+
+    // Owner saves org-default (null), wpA (by ID), and wpB (by legacy branch) concurrently in same slot
+    await request(app)
+      .put(`/api/teams/${org.teamId}/schedule-builder/requirements`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({
+        weekStart,
+        requirements: [
+          { dayIndex: 0, shiftWindow: 'MORNING', requiredCount: 2, department: 'ER' },
+          { dayIndex: 0, shiftWindow: 'MORNING', requiredCount: 5, department: 'ER', workplaceId: wpA.id },
+          { dayIndex: 0, shiftWindow: 'MORNING', requiredCount: 3, department: 'ER', branch: 'WSR Clinic B' },
+        ],
+      })
+      .expect(200);
+
+    // Update wpA in place via conflict index without overwriting org-default or wpB
+    await request(app)
+      .put(`/api/teams/${org.teamId}/schedule-builder/requirements`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({
+        weekStart,
+        requirements: [{ dayIndex: 0, shiftWindow: 'MORNING', requiredCount: 7, department: 'ER', workplaceId: wpA.id }],
+      })
+      .expect(200);
+
+    const wsrRows = await withTenantPgClient(org.teamId, (client) =>
+      client.query(
+        `SELECT workplace_id, branch, required_count
+         FROM weekly_staffing_requirements
+         WHERE team_id = $1 AND week_start = $2::date
+         ORDER BY required_count ASC`,
+        [org.teamId, weekStart]
+      )
+    );
+    expect(wsrRows.rows).toEqual([
+      { workplace_id: null, branch: null, required_count: 2 },
+      { workplace_id: wpB.id, branch: 'WSR Clinic B', required_count: 3 },
+      { workplace_id: wpA.id, branch: 'WSR Clinic A', required_count: 7 },
+    ]);
+
+    const wsrAudit = await withTenantPgClient(org.teamId, (client) =>
+      client.query(
+        `SELECT workplace_id, workplace_name FROM audit_events WHERE team_id = $1 AND event_type = 'STAFFING_REQUIREMENT_UPDATED'`,
+        [org.teamId]
+      )
+    );
+    expect(wsrAudit.rows.length).toBe(4);
+    expect(wsrAudit.rows.some((r: any) => r.workplace_id === wpA.id && r.workplace_name === 'WSR Clinic A')).toBe(true);
+    expect(wsrAudit.rows.some((r: any) => r.workplace_id === wpB.id && r.workplace_name === 'WSR Clinic B')).toBe(true);
+  });
+
+  it('14. Stage 3.2 Phase 2: deactivation review matches renamed workplace by workplace_id, reports WSRs, reassigns both ID & branch, and audits decisions', async () => {
+    const org = await signupOwner('s32-p2-deact');
+    const wpOld = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'Old Annex' }).expect(201)
+    ).body.workplace;
+    const wpDest = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'New Flagship' }).expect(201)
+    ).body.workplace;
+
+    const futureStart = new Date(Date.now() + 7 * 86400_000).toISOString();
+    const futureEnd = new Date(Date.now() + 7 * 86400_000 + 8 * 3600_000).toISOString();
+    const futureWeekStart = new Date(Date.now() + 7 * 86400_000).toISOString().slice(0, 10);
+
+    const shiftRes = await request(app)
+      .post(`/api/teams/${org.teamId}/shifts`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ roleRequired: 'Nurse', department: 'ICU', workplaceId: wpOld.id, startTime: futureStart, endTime: futureEnd, status: 'OPEN' })
+      .expect(201);
+    const shiftId = shiftRes.body.shift.id as string;
+
+    await request(app)
+      .put(`/api/teams/${org.teamId}/schedule-builder/requirements`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({
+        weekStart: futureWeekStart,
+        requirements: [{ dayIndex: 1, shiftWindow: 'MORNING', requiredCount: 4, department: 'ICU', workplaceId: wpOld.id }],
+      })
+      .expect(200);
+
+    // Rename wpOld AFTER shift creation (so shifts.branch is still "Old Annex" while wpOld.name is "Renamed Annex")
+    await request(app)
+      .patch(`/api/teams/${org.teamId}/workplaces/${wpOld.id}`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ name: 'Renamed Annex' })
+      .expect(200);
+
+    // Create deactivation review -> MUST still match shiftId via workplace_id AND include affected WSR!
+    const revRes = await request(app)
+      .post(`/api/teams/${org.teamId}/workplaces/${wpOld.id}/deactivation-reviews`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({})
+      .expect(201);
+    expect(revRes.body.affectedFutureShifts.map((s: any) => s.shiftId)).toEqual([shiftId]);
+    expect(revRes.body.affectedFutureShifts[0].workplaceId).toBe(wpOld.id);
+    expect(revRes.body.affectedStaffingRequirements).toHaveLength(1);
+    expect(revRes.body.affectedStaffingRequirements[0].workplaceId).toBe(wpOld.id);
+    expect(revRes.body.review.summary.affectedStaffingRequirementsCount).toBe(1);
+
+    // Decide REASSIGN_TO_WORKPLACE -> wpDest, then apply
+    await request(app)
+      .put(`/api/teams/${org.teamId}/workplaces/${wpOld.id}/deactivation-reviews/${revRes.body.review.id}/decisions`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({
+        decisions: [{ shiftId, decision: 'REASSIGN_TO_WORKPLACE', targetWorkplaceId: wpDest.id, reason: 'Annex consolidated' }],
+      })
+      .expect(200);
+
+    await request(app)
+      .post(`/api/teams/${org.teamId}/workplaces/${wpOld.id}/deactivation-reviews/${revRes.body.review.id}/apply`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ idempotencyKey: `p2-deact-${crypto.randomUUID()}` })
+      .expect(200);
+
+    // Verify BOTH shifts.workplace_id AND shifts.branch updated to wpDest!
+    const movedShift = await withTenantPgClient(org.teamId, (client) =>
+      client.query(`SELECT workplace_id, branch FROM shifts WHERE id = $1`, [shiftId])
+    );
+    expect(movedShift.rows[0]).toEqual({ workplace_id: wpDest.id, branch: 'New Flagship' });
+
+    // Verify WORKPLACE_DEACTIVATION_DECISION_APPLIED audit event recorded atomically
+    const decisionAudit = await withTenantPgClient(org.teamId, (client) =>
+      client.query(
+        `SELECT event_type, shift_id, workplace_id, workplace_name, reason_code
+         FROM audit_events
+         WHERE team_id = $1 AND event_type = 'WORKPLACE_DEACTIVATION_DECISION_APPLIED'`,
+        [org.teamId]
+      )
+    );
+    expect(decisionAudit.rows).toHaveLength(1);
+    expect(decisionAudit.rows[0]).toMatchObject({
+      event_type: 'WORKPLACE_DEACTIVATION_DECISION_APPLIED',
+      shift_id: shiftId,
+      workplace_id: wpDest.id,
+      workplace_name: 'New Flagship',
+      reason_code: 'REASSIGN_TO_WORKPLACE',
+    });
+  });
+
+  it('15. Stage 3.2 Phase 2: verifies transactional rollback atomicity, LEGACY_BRANCH mode preservation, and pure-legacy compatibility', async () => {
+    // 1) Pure-legacy org with ZERO workplaces rows continues working seamlessly
+    const legacyOrg = await signupOwner('s32-p2-legacy');
+    const legacyStaff = await inviteAndJoinMember({
+      ownerToken: legacyOrg.token,
+      teamId: legacyOrg.teamId,
+      role: 'STAFF',
+      label: 'p2-legacy-staff',
+    });
+    const legacyShift = await request(app)
+      .post(`/api/teams/${legacyOrg.teamId}/shifts`)
+      .set('Authorization', `Bearer ${legacyOrg.token}`)
+      .send({
+        roleRequired: 'Clerk',
+        department: 'Ops',
+        branch: 'Legacy Branch',
+        assignedUserId: legacyStaff.userId,
+        startTime: '2026-11-02T09:00:00.000Z',
+        endTime: '2026-11-02T17:00:00.000Z',
+        status: 'PUBLISHED',
+      })
+      .expect(201);
+    expect(legacyShift.body.shift.workplaceId).toBeNull();
+    expect(legacyShift.body.shift.branch).toBe('Legacy Branch');
+
+    // 2) Confirm ALL organisations remain in LEGACY_BRANCH mode (Phase 2 must NOT activate WORKPLACE_ID)
+    const modeRes = await pool.query<{ workplace_authz_mode: string }>(
+      `SELECT DISTINCT workplace_authz_mode FROM teams`
+    );
+    expect(modeRes.rows.map((r) => r.workplace_authz_mode)).toEqual(['LEGACY_BRANCH']);
+
+    // 3) Transactional rollback test: force audit_events insert failure -> BOTH membership_workplaces AND team_memberships roll back atomically!
+    const org = await signupOwner('s32-p2-tx');
+    const wpA = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'Tx Branch A' }).expect(201)
+    ).body.workplace;
+    const wpB = (
+      await request(app).post(`/api/teams/${org.teamId}/workplaces`).set('Authorization', `Bearer ${org.token}`).send({ name: 'Tx Branch B' }).expect(201)
+    ).body.workplace;
+    const staff = await inviteAndJoinMember({ ownerToken: org.token, teamId: org.teamId, role: 'STAFF', label: 'p2-tx-staff' });
+    await request(app)
+      .put(`/api/teams/${org.teamId}/members/${staff.userId}/workplaces`)
+      .set('Authorization', `Bearer ${org.token}`)
+      .send({ primaryWorkplaceId: wpA.id })
+      .expect(200);
+
+    // Inject temporary trigger on audit_events to simulate DB failure during dual-write audit commit
+    await pool.query(`
+      CREATE OR REPLACE FUNCTION fail_test_audit_insert() RETURNS TRIGGER AS $$
+      BEGIN
+        IF NEW.event_type = 'WORKPLACE_ACCESS_GRANTED' AND NEW.workplace_id = '${wpB.id}' THEN
+          RAISE EXCEPTION 'Simulated audit failure';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER trg_test_fail_audit BEFORE INSERT ON audit_events
+      FOR EACH ROW EXECUTE FUNCTION fail_test_audit_insert();
+    `);
+    try {
+      const failRes = await request(app)
+        .put(`/api/teams/${org.teamId}/members/${staff.userId}/workplaces`)
+        .set('Authorization', `Bearer ${org.token}`)
+        .send({ primaryWorkplaceId: wpB.id });
+      expect(failRes.status).toBe(503);
+
+      // Verify NEITHER membership_workplaces NOR team_memberships changed (still wpA / 'Tx Branch A')
+      const memAfter = await pool.query(
+        `SELECT assigned_branch, authorized_branches FROM team_memberships WHERE team_id = $1 AND user_id = $2`,
+        [org.teamId, staff.userId]
+      );
+      expect(memAfter.rows[0].assigned_branch).toBe('Tx Branch A');
+      expect(memAfter.rows[0].authorized_branches).toEqual(['Tx Branch A']);
+
+      const wpAfter = await request(app)
+        .get(`/api/teams/${org.teamId}/members/${staff.userId}/workplaces`)
+        .set('Authorization', `Bearer ${org.token}`)
+        .expect(200);
+      expect(wpAfter.body.primaryWorkplace?.workplaceId).toBe(wpA.id);
+    } finally {
+      await pool.query(`
+        DROP TRIGGER IF EXISTS trg_test_fail_audit ON audit_events;
+        DROP FUNCTION IF EXISTS fail_test_audit_insert();
+      `);
     }
   });
 });

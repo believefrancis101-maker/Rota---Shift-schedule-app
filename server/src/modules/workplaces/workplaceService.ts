@@ -172,6 +172,154 @@ async function recordWorkplaceActivity(
   );
 }
 
+export interface ResolvedWorkplaceResult {
+  workplaceId: string | null;
+  branchName: string | null;
+  status: WorkplaceStatus | null;
+}
+
+export interface ResolvedInvitationWorkplaces {
+  primaryWorkplace: { id: string; name: string } | null;
+  additionalWorkplaces: Array<{ id: string; name: string }>;
+  managerScopeWorkplaces: Array<{ id: string; name: string }>;
+  legacyAssignedBranch: string | null;
+  legacyAuthorizedBranches: string[] | null;
+}
+
+export interface ScopedWorkplaceActor {
+  userId: string;
+  membershipId?: string;
+  role: 'OWNER' | 'MANAGER' | 'STAFF';
+  managerPermissionsConfigured: boolean;
+  permissions: string[];
+}
+
+function escapeSqlLikePattern(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+/**
+ * Resolve a workplace reference from an explicit workplaceId and/or legacy branch string.
+ * - Explicit workplaceId: must exist in the same org; rejects cross-org/missing (404), inactive (409),
+ *   and branch-name mismatch (400).
+ * - Legacy branch only: resolves exact normalized match; rejects inactive (409) and ambiguous multi-match (409).
+ *   Preserves legacy unmapped string when allowUnmappedLegacy !== false (for orgs without workplaces rows yet).
+ */
+export async function resolveWorkplaceInput(
+  client: PoolClient,
+  teamId: string,
+  input: { workplaceId?: string | null; branch?: string | null },
+  opts: { requireActive?: boolean; allowUnmappedLegacy?: boolean } = {}
+): Promise<ResolvedWorkplaceResult> {
+  const requireActive = opts.requireActive !== false;
+  const allowUnmappedLegacy = opts.allowUnmappedLegacy !== false;
+  const rawId = typeof input.workplaceId === 'string' ? input.workplaceId.trim() : '';
+  const rawBranch = typeof input.branch === 'string' ? input.branch.trim() : '';
+
+  if (!rawId && !rawBranch) {
+    return { workplaceId: null, branchName: null, status: null };
+  }
+
+  if (rawId) {
+    const res = await client.query<{
+      id: string;
+      name: string;
+      name_normalized: string;
+      status: string;
+    }>(
+      `SELECT id, name, name_normalized, status
+       FROM workplaces
+       WHERE team_id = $1 AND id = $2
+       FOR SHARE`,
+      [teamId, rawId]
+    );
+    if ((res.rowCount ?? 0) === 0) {
+      throw new WorkplaceServiceError(404, 'WORKPLACE_NOT_FOUND', 'Workplace not found in this organisation.');
+    }
+    const row = res.rows[0];
+    const status: WorkplaceStatus = String(row.status) === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    if (requireActive && status !== 'ACTIVE') {
+      throw new WorkplaceServiceError(
+        409,
+        'WORKPLACE_INACTIVE',
+        `Workplace ${row.name} is inactive and cannot be assigned for operational use.`
+      );
+    }
+    if (rawBranch && rawBranch.toLowerCase() !== String(row.name_normalized)) {
+      throw new WorkplaceServiceError(
+        400,
+        'WORKPLACE_BRANCH_MISMATCH',
+        'Provided branch name does not match the specified workplaceId.'
+      );
+    }
+    return { workplaceId: String(row.id), branchName: String(row.name), status };
+  }
+
+  const normalized = rawBranch.toLowerCase();
+  const exactRes = await client.query<{
+    id: string;
+    name: string;
+    name_normalized: string;
+    status: string;
+  }>(
+    `SELECT id, name, name_normalized, status
+     FROM workplaces
+     WHERE team_id = $1 AND name_normalized = $2
+     FOR SHARE`,
+    [teamId, normalized]
+  );
+  if ((exactRes.rowCount ?? 0) > 0) {
+    const row = exactRes.rows[0];
+    const status: WorkplaceStatus = String(row.status) === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    if (requireActive && status !== 'ACTIVE') {
+      throw new WorkplaceServiceError(
+        409,
+        'WORKPLACE_INACTIVE',
+        `Workplace ${row.name} is inactive and cannot be assigned for operational use.`
+      );
+    }
+    return { workplaceId: String(row.id), branchName: String(row.name), status };
+  }
+
+  // Never guess when a legacy branch token ambiguously matches multiple workplaces (e.g. "Ikeja" -> "Ikeja North" & "Ikeja South").
+  const escaped = escapeSqlLikePattern(normalized);
+  const ambiguousRes = await client.query<{ id: string; name: string }>(
+    `SELECT id, name
+     FROM workplaces
+     WHERE team_id = $1
+       AND (
+         name_normalized LIKE $2 ESCAPE '\\'
+         OR name_normalized LIKE $3 ESCAPE '\\'
+         OR name_normalized LIKE $4 ESCAPE '\\'
+         OR name_normalized LIKE $5 ESCAPE '\\'
+         OR name_normalized LIKE $6 ESCAPE '\\'
+       )
+     LIMIT 5`,
+    [teamId, `${escaped} %`, `% ${escaped}`, `% ${escaped} %`, `${escaped}-%`, `%-${escaped}`]
+  );
+  if ((ambiguousRes.rowCount ?? 0) >= 2) {
+    throw new WorkplaceServiceError(
+      409,
+      'WORKPLACE_AMBIGUOUS',
+      `Branch "${rawBranch}" ambiguously matches multiple workplaces. Specify an explicit workplaceId or exact workplace name.`,
+      {
+        branch: rawBranch,
+        candidates: ambiguousRes.rows.map((r) => ({ id: String(r.id), name: String(r.name) })),
+      }
+    );
+  }
+
+  if (!allowUnmappedLegacy) {
+    throw new WorkplaceServiceError(
+      404,
+      'WORKPLACE_NOT_FOUND',
+      `No matching workplace found for "${rawBranch}" in this organisation.`
+    );
+  }
+
+  return { workplaceId: null, branchName: rawBranch, status: null };
+}
+
 /**
  * List workplaces for a single organisation (including INACTIVE for history/admin visibility).
  */
@@ -198,6 +346,545 @@ export async function listTeamWorkplaces(
   const activeCount = workplaces.filter((w) => w.status === 'ACTIVE').length;
   const inactiveCount = workplaces.filter((w) => w.status === 'INACTIVE').length;
   return { workplaces, activeCount, inactiveCount };
+}
+
+/**
+ * Role-scoped workplace list (Stage 3.2 Phase 2 §9):
+ * - OWNER: organisation-wide visibility.
+ * - MANAGER: only explicit active MANAGER_SCOPE workplaces (requires configured manager + ORG.WORKPLACES.VIEW).
+ * - STAFF: only explicit active STAFF_PRIMARY / STAFF_AUTHORIZED workplaces.
+ */
+export async function listScopedWorkplacesForActor(
+  client: PoolClient,
+  teamId: string,
+  actor: ScopedWorkplaceActor,
+  opts: { status?: WorkplaceStatus } = {}
+): Promise<{ workplaces: WorkplaceRecord[]; activeCount: number; inactiveCount: number }> {
+  if (actor.role === 'OWNER') {
+    return listTeamWorkplaces(client, teamId, opts);
+  }
+
+  if (actor.role === 'MANAGER') {
+    if (!actor.managerPermissionsConfigured) {
+      throw new WorkplaceServiceError(
+        403,
+        'MANAGER_NOT_CONFIGURED',
+        'Manager permissions have not been configured by an Organisation Owner.'
+      );
+    }
+    if (!actor.permissions.includes('ORG.WORKPLACES.VIEW')) {
+      throw new WorkplaceServiceError(
+        403,
+        'PERMISSION_REQUIRED',
+        'ORG.WORKPLACES.VIEW permission is required to view workplaces.',
+        { missingPermissions: ['ORG.WORKPLACES.VIEW'] }
+      );
+    }
+    if (!actor.membershipId) {
+      return { workplaces: [], activeCount: 0, inactiveCount: 0 };
+    }
+    const params: unknown[] = [teamId, actor.membershipId];
+    let statusClause = '';
+    if (opts.status) {
+      params.push(opts.status);
+      statusClause = ` AND w.status = $${params.length}`;
+    }
+    const res = await client.query(
+      `SELECT w.id, w.team_id, w.name, w.name_normalized, w.status,
+              w.created_at, w.updated_at, w.created_by, w.updated_by, w.deactivated_at, w.deactivated_by
+       FROM workplaces w
+       WHERE w.team_id = $1
+         ${statusClause}
+         AND EXISTS (
+           SELECT 1
+           FROM membership_workplaces mw
+           WHERE mw.team_id = w.team_id
+             AND mw.workplace_id = w.id
+             AND mw.membership_id = $2
+             AND mw.relationship_type = 'MANAGER_SCOPE'
+             AND mw.status = 'ACTIVE'
+         )
+       ORDER BY CASE WHEN w.status = 'ACTIVE' THEN 0 ELSE 1 END, LOWER(w.name) ASC, w.created_at ASC`,
+      params
+    );
+    const workplaces = res.rows.map(mapWorkplaceRow);
+    return {
+      workplaces,
+      activeCount: workplaces.filter((w) => w.status === 'ACTIVE').length,
+      inactiveCount: workplaces.filter((w) => w.status === 'INACTIVE').length,
+    };
+  }
+
+  // STAFF: only STAFF_PRIMARY and STAFF_AUTHORIZED
+  if (!actor.membershipId) {
+    return { workplaces: [], activeCount: 0, inactiveCount: 0 };
+  }
+  const params: unknown[] = [teamId, actor.membershipId];
+  let statusClause = '';
+  if (opts.status) {
+    params.push(opts.status);
+    statusClause = ` AND w.status = $${params.length}`;
+  }
+  const res = await client.query(
+    `SELECT w.id, w.team_id, w.name, w.name_normalized, w.status,
+            w.created_at, w.updated_at, w.created_by, w.updated_by, w.deactivated_at, w.deactivated_by
+     FROM workplaces w
+     WHERE w.team_id = $1
+       ${statusClause}
+       AND EXISTS (
+         SELECT 1
+         FROM membership_workplaces mw
+         WHERE mw.team_id = w.team_id
+           AND mw.workplace_id = w.id
+           AND mw.membership_id = $2
+           AND mw.relationship_type IN ('STAFF_PRIMARY', 'STAFF_AUTHORIZED')
+           AND mw.status = 'ACTIVE'
+       )
+     ORDER BY CASE WHEN w.status = 'ACTIVE' THEN 0 ELSE 1 END, LOWER(w.name) ASC, w.created_at ASC`,
+    params
+  );
+  const workplaces = res.rows.map(mapWorkplaceRow);
+  return {
+    workplaces,
+    activeCount: workplaces.filter((w) => w.status === 'ACTIVE').length,
+    inactiveCount: workplaces.filter((w) => w.status === 'INACTIVE').length,
+  };
+}
+
+/**
+ * Synchronise legacy team_memberships.assigned_branch and authorized_branches from active
+ * membership_workplaces rows inside the caller's active transaction.
+ *
+ * Security invariants:
+ * - OWNER: never writes legacy branch restrictions (preserves organisation-wide authority).
+ * - MANAGER: derives legacy scope strictly from active MANAGER_SCOPE rows (never from staff rows).
+ * - STAFF: derives assigned_branch from STAFF_PRIMARY and authorized_branches from STAFF_PRIMARY + STAFF_AUTHORIZED.
+ */
+export async function syncMembershipLegacyBranchesFromCanonical(
+  client: PoolClient,
+  teamId: string,
+  membershipId: string,
+  memberRole: string
+): Promise<{ assignedBranch: string | null; authorizedBranches: string[] | null }> {
+  const role = String(memberRole || '').toUpperCase();
+  if (role === 'OWNER') {
+    return { assignedBranch: null, authorizedBranches: null };
+  }
+
+  const relRes = await client.query<{ relationship_type: string; name: string }>(
+    `SELECT mw.relationship_type, w.name
+     FROM membership_workplaces mw
+     JOIN workplaces w
+       ON w.id = mw.workplace_id
+      AND w.team_id = mw.team_id
+     WHERE mw.team_id = $1
+       AND mw.membership_id = $2
+       AND mw.status = 'ACTIVE'
+     ORDER BY CASE mw.relationship_type
+       WHEN 'STAFF_PRIMARY' THEN 0
+       WHEN 'STAFF_AUTHORIZED' THEN 1
+       WHEN 'MANAGER_SCOPE' THEN 2
+       ELSE 3
+     END, LOWER(w.name) ASC`,
+    [teamId, membershipId]
+  );
+
+  const dedupe = (names: string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const n of names) {
+      const clean = n.trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    return out;
+  };
+
+  let assignedBranch: string | null = null;
+  let authorizedBranches: string[] | null = null;
+
+  if (role === 'MANAGER') {
+    const scopeNames = dedupe(
+      relRes.rows.filter((r) => r.relationship_type === 'MANAGER_SCOPE').map((r) => String(r.name))
+    );
+    assignedBranch = scopeNames[0] ?? null;
+    authorizedBranches = scopeNames.length > 0 ? scopeNames : null;
+  } else {
+    const primaryRow = relRes.rows.find((r) => r.relationship_type === 'STAFF_PRIMARY');
+    const authNames = relRes.rows
+      .filter((r) => r.relationship_type === 'STAFF_AUTHORIZED')
+      .map((r) => String(r.name));
+    const combined = dedupe([...(primaryRow ? [String(primaryRow.name)] : []), ...authNames]);
+    assignedBranch = primaryRow ? String(primaryRow.name) : combined[0] ?? null;
+    authorizedBranches = combined.length > 0 ? combined : null;
+  }
+
+  await client.query(
+    `UPDATE team_memberships
+     SET assigned_branch = $1, authorized_branches = $2
+     WHERE id = $3 AND team_id = $4`,
+    [assignedBranch, authorizedBranches, membershipId, teamId]
+  );
+
+  return { assignedBranch, authorizedBranches };
+}
+
+/**
+ * Resolve structured workplace inputs (canonical IDs and/or legacy branch names) for invitations
+ * or join-request approvals without conflating STAFF vs MANAGER_SCOPE relationships.
+ */
+export async function resolveInvitationWorkplacesInput(
+  client: PoolClient,
+  teamId: string,
+  roleRaw: string,
+  input: {
+    primaryWorkplaceId?: string | null;
+    additionalWorkplaceIds?: string[];
+    managerScopeWorkplaceIds?: string[];
+    assignedBranch?: string | null;
+    authorizedBranches?: string[] | null;
+  }
+): Promise<ResolvedInvitationWorkplaces> {
+  const role = String(roleRaw || 'STAFF').toUpperCase();
+  const hasPrimaryId = input.primaryWorkplaceId !== undefined && input.primaryWorkplaceId !== null && String(input.primaryWorkplaceId).trim() !== '';
+  const hasAdditionalIds = Array.isArray(input.additionalWorkplaceIds);
+  const hasManagerScopeIds = Array.isArray(input.managerScopeWorkplaceIds);
+
+  const cleanAdditionalIds = Array.from(
+    new Set((input.additionalWorkplaceIds || []).map((id) => String(id || '').trim()).filter(Boolean))
+  );
+  const cleanManagerScopeIds = Array.from(
+    new Set((input.managerScopeWorkplaceIds || []).map((id) => String(id || '').trim()).filter(Boolean))
+  );
+
+  if (cleanManagerScopeIds.length > 0 && role !== 'MANAGER') {
+    throw new WorkplaceServiceError(
+      400,
+      'INVALID_MANAGER_SCOPE_ROLE',
+      'MANAGER_SCOPE workplace authority may only be assigned to MANAGER memberships.'
+    );
+  }
+
+  let primaryWorkplace: { id: string; name: string } | null = null;
+  const additionalWorkplaces: Array<{ id: string; name: string }> = [];
+  const managerScopeWorkplaces: Array<{ id: string; name: string }> = [];
+  const seenAdditional = new Set<string>();
+  const seenManagerScope = new Set<string>();
+
+  if (hasPrimaryId) {
+    const resolved = await resolveWorkplaceInput(
+      client,
+      teamId,
+      { workplaceId: String(input.primaryWorkplaceId).trim() },
+      { requireActive: true }
+    );
+    primaryWorkplace = { id: resolved.workplaceId!, name: resolved.branchName! };
+  }
+
+  for (const id of cleanAdditionalIds) {
+    if (primaryWorkplace && id === primaryWorkplace.id) {
+      throw new WorkplaceServiceError(
+        400,
+        'DUPLICATE_PRIMARY_WORKPLACE',
+        'Primary workplace cannot also be listed in additionalWorkplaceIds.'
+      );
+    }
+    const resolved = await resolveWorkplaceInput(client, teamId, { workplaceId: id }, { requireActive: true });
+    if (!seenAdditional.has(resolved.workplaceId!)) {
+      seenAdditional.add(resolved.workplaceId!);
+      additionalWorkplaces.push({ id: resolved.workplaceId!, name: resolved.branchName! });
+    }
+  }
+
+  for (const id of cleanManagerScopeIds) {
+    const resolved = await resolveWorkplaceInput(client, teamId, { workplaceId: id }, { requireActive: true });
+    if (!seenManagerScope.has(resolved.workplaceId!)) {
+      seenManagerScope.add(resolved.workplaceId!);
+      managerScopeWorkplaces.push({ id: resolved.workplaceId!, name: resolved.branchName! });
+    }
+  }
+
+  const rawAssigned = typeof input.assignedBranch === 'string' && input.assignedBranch.trim() ? input.assignedBranch.trim() : null;
+  const rawAuthorized = Array.isArray(input.authorizedBranches)
+    ? input.authorizedBranches.map((b) => String(b || '').trim()).filter(Boolean)
+    : [];
+
+  let legacyAssignedBranch: string | null = null;
+  const legacyAuthNames: string[] = [];
+  const pushLegacyAuth = (name: string | null | undefined) => {
+    if (!name) return;
+    const clean = name.trim();
+    if (!clean) return;
+    if (!legacyAuthNames.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      legacyAuthNames.push(clean);
+    }
+  };
+
+  if (role === 'OWNER') {
+    return {
+      primaryWorkplace,
+      additionalWorkplaces,
+      managerScopeWorkplaces: [],
+      legacyAssignedBranch: null,
+      legacyAuthorizedBranches: null,
+    };
+  }
+
+  if (role === 'MANAGER') {
+    // If explicit managerScopeWorkplaceIds were provided, use those exclusively for Manager legacy scope.
+    if (hasManagerScopeIds) {
+      for (const w of managerScopeWorkplaces) pushLegacyAuth(w.name);
+      legacyAssignedBranch = managerScopeWorkplaces[0]?.name ?? null;
+    } else if (rawAssigned || rawAuthorized.length > 0) {
+      // Legacy client path: resolve legacy branches strictly as MANAGER_SCOPE.
+      const legacyInputs = [...(rawAssigned ? [rawAssigned] : []), ...rawAuthorized];
+      for (const branchStr of legacyInputs) {
+        const resolved = await resolveWorkplaceInput(client, teamId, { branch: branchStr }, { requireActive: true });
+        if (resolved.workplaceId && !seenManagerScope.has(resolved.workplaceId)) {
+          seenManagerScope.add(resolved.workplaceId);
+          managerScopeWorkplaces.push({ id: resolved.workplaceId, name: resolved.branchName! });
+        }
+        pushLegacyAuth(resolved.branchName);
+      }
+      legacyAssignedBranch = legacyAuthNames[0] ?? null;
+    }
+    return {
+      primaryWorkplace,
+      additionalWorkplaces,
+      managerScopeWorkplaces,
+      legacyAssignedBranch,
+      legacyAuthorizedBranches: legacyAuthNames.length > 0 ? legacyAuthNames : null,
+    };
+  }
+
+  // STAFF role
+  if (hasPrimaryId || hasAdditionalIds) {
+    if (primaryWorkplace) {
+      legacyAssignedBranch = primaryWorkplace.name;
+      pushLegacyAuth(primaryWorkplace.name);
+    }
+    for (const w of additionalWorkplaces) {
+      pushLegacyAuth(w.name);
+    }
+    if (!legacyAssignedBranch && legacyAuthNames.length > 0) {
+      legacyAssignedBranch = legacyAuthNames[0];
+    }
+  } else if (rawAssigned || rawAuthorized.length > 0) {
+    if (rawAssigned) {
+      const resolvedPrimary = await resolveWorkplaceInput(client, teamId, { branch: rawAssigned }, { requireActive: true });
+      if (resolvedPrimary.workplaceId) {
+        primaryWorkplace = { id: resolvedPrimary.workplaceId, name: resolvedPrimary.branchName! };
+      }
+      legacyAssignedBranch = resolvedPrimary.branchName;
+      pushLegacyAuth(resolvedPrimary.branchName);
+    }
+    for (const branchStr of rawAuthorized) {
+      const resolved = await resolveWorkplaceInput(client, teamId, { branch: branchStr }, { requireActive: true });
+      if (resolved.workplaceId) {
+        if (!primaryWorkplace || resolved.workplaceId !== primaryWorkplace.id) {
+          if (!seenAdditional.has(resolved.workplaceId)) {
+            seenAdditional.add(resolved.workplaceId);
+            additionalWorkplaces.push({ id: resolved.workplaceId, name: resolved.branchName! });
+          }
+        }
+      }
+      pushLegacyAuth(resolved.branchName);
+    }
+    if (!legacyAssignedBranch && legacyAuthNames.length > 0) {
+      legacyAssignedBranch = legacyAuthNames[0];
+    }
+  }
+
+  return {
+    primaryWorkplace,
+    additionalWorkplaces,
+    managerScopeWorkplaces: [],
+    legacyAssignedBranch,
+    legacyAuthorizedBranches: legacyAuthNames.length > 0 ? legacyAuthNames : null,
+  };
+}
+
+/**
+ * Persist structured invitation_workplaces rows inside the invitation creation transaction.
+ */
+export async function syncInvitationWorkplacesInTx(
+  client: PoolClient,
+  teamId: string,
+  invitationId: string,
+  actorUserId: string | null,
+  resolved: ResolvedInvitationWorkplaces
+): Promise<void> {
+  const rows: Array<{ workplaceId: string; relationshipType: WorkplaceRelationshipType }> = [];
+  if (resolved.primaryWorkplace) {
+    rows.push({ workplaceId: resolved.primaryWorkplace.id, relationshipType: 'STAFF_PRIMARY' });
+  }
+  for (const w of resolved.additionalWorkplaces) {
+    rows.push({ workplaceId: w.id, relationshipType: 'STAFF_AUTHORIZED' });
+  }
+  for (const w of resolved.managerScopeWorkplaces) {
+    rows.push({ workplaceId: w.id, relationshipType: 'MANAGER_SCOPE' });
+  }
+
+  for (const r of rows) {
+    await client.query(
+      `INSERT INTO invitation_workplaces
+         (id, team_id, invitation_id, workplace_id, relationship_type, status, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $6)
+       ON CONFLICT (invitation_id, workplace_id, relationship_type) DO UPDATE
+         SET status = 'ACTIVE', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [crypto.randomUUID(), teamId, invitationId, r.workplaceId, r.relationshipType, actorUserId]
+    );
+  }
+}
+
+/**
+ * Copy active invitation_workplaces rows (or unambiguously resolved legacy invitation branches)
+ * into membership_workplaces inside the invitation acceptance transaction, sync legacy columns,
+ * and emit canonical WORKPLACE_ACCESS_GRANTED audit events.
+ */
+export async function copyInvitationWorkplacesToMembershipInTx(
+  client: PoolClient,
+  params: {
+    teamId: string;
+    invitationId: string;
+    membershipId: string;
+    userId: string;
+    role: string;
+    actorUserId: string | null;
+    fallbackAssignedBranch?: string | null;
+    fallbackAuthorizedBranches?: string[] | null;
+  }
+): Promise<{ workplaceId: string | null; workplaceName: string | null; copiedCount: number }> {
+  const role = String(params.role || 'STAFF').toUpperCase();
+  const invWpRes = await client.query<{
+    workplace_id: string;
+    relationship_type: WorkplaceRelationshipType;
+    name: string;
+    workplace_status: string;
+  }>(
+    `SELECT iw.workplace_id, iw.relationship_type, w.name, w.status AS workplace_status
+     FROM invitation_workplaces iw
+     JOIN workplaces w
+       ON w.id = iw.workplace_id
+      AND w.team_id = iw.team_id
+     WHERE iw.team_id = $1
+       AND iw.invitation_id = $2
+       AND iw.status = 'ACTIVE'
+     ORDER BY CASE iw.relationship_type
+       WHEN 'STAFF_PRIMARY' THEN 0
+       WHEN 'STAFF_AUTHORIZED' THEN 1
+       WHEN 'MANAGER_SCOPE' THEN 2
+       ELSE 3
+     END, LOWER(w.name) ASC
+     FOR SHARE`,
+    [params.teamId, params.invitationId]
+  );
+
+  const toCopy: Array<{ workplaceId: string; workplaceName: string; relationshipType: WorkplaceRelationshipType }> = [];
+
+  if ((invWpRes.rowCount ?? 0) > 0) {
+    for (const row of invWpRes.rows) {
+      if (String(row.workplace_status) !== 'ACTIVE') {
+        throw new WorkplaceServiceError(
+          409,
+          'WORKPLACE_INACTIVE',
+          `Workplace ${row.name} is inactive and cannot be assigned during invitation acceptance.`
+        );
+      }
+      if (row.relationship_type === 'MANAGER_SCOPE' && role !== 'MANAGER') {
+        throw new WorkplaceServiceError(
+          400,
+          'INVALID_MANAGER_SCOPE_ROLE',
+          'MANAGER_SCOPE workplace authority requires a MANAGER membership.'
+        );
+      }
+      toCopy.push({
+        workplaceId: String(row.workplace_id),
+        workplaceName: String(row.name),
+        relationshipType: row.relationship_type,
+      });
+    }
+  } else if (role !== 'OWNER' && (params.fallbackAssignedBranch || (params.fallbackAuthorizedBranches && params.fallbackAuthorizedBranches.length > 0))) {
+    // Legacy pre-Phase-2 invitation: resolve any unambiguous active workplaces.
+    const resolved = await resolveInvitationWorkplacesInput(client, params.teamId, role, {
+      assignedBranch: params.fallbackAssignedBranch,
+      authorizedBranches: params.fallbackAuthorizedBranches,
+    });
+    if (resolved.primaryWorkplace) {
+      toCopy.push({
+        workplaceId: resolved.primaryWorkplace.id,
+        workplaceName: resolved.primaryWorkplace.name,
+        relationshipType: 'STAFF_PRIMARY',
+      });
+    }
+    for (const w of resolved.additionalWorkplaces) {
+      toCopy.push({ workplaceId: w.id, workplaceName: w.name, relationshipType: 'STAFF_AUTHORIZED' });
+    }
+    for (const w of resolved.managerScopeWorkplaces) {
+      toCopy.push({ workplaceId: w.id, workplaceName: w.name, relationshipType: 'MANAGER_SCOPE' });
+    }
+  }
+
+  for (const item of toCopy) {
+    if (item.relationshipType === 'STAFF_PRIMARY') {
+      await client.query(
+        `UPDATE membership_workplaces
+         SET status = 'INACTIVE', updated_by = $1, updated_at = NOW()
+         WHERE team_id = $2
+           AND membership_id = $3
+           AND relationship_type = 'STAFF_PRIMARY'
+           AND status = 'ACTIVE'
+           AND workplace_id <> $4`,
+        [params.actorUserId, params.teamId, params.membershipId, item.workplaceId]
+      );
+    }
+    await client.query(
+      `INSERT INTO membership_workplaces
+         (id, team_id, membership_id, workplace_id, relationship_type, status, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $6)
+       ON CONFLICT (membership_id, workplace_id, relationship_type) DO UPDATE
+         SET status = 'ACTIVE', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [crypto.randomUUID(), params.teamId, params.membershipId, item.workplaceId, item.relationshipType, params.actorUserId]
+    );
+    await recordAuditEvent(client, {
+      teamId: params.teamId,
+      eventType: 'WORKPLACE_ACCESS_GRANTED',
+      visibility: 'PERSONAL_AND_ADMIN',
+      actorUserId: params.actorUserId,
+      actorRole: role,
+      subjectUserId: params.userId,
+      subjectMembershipId: params.membershipId,
+      workplaceId: item.workplaceId,
+      workplaceName: item.workplaceName,
+      resourceType: 'membership_workplace',
+      resourceId: params.membershipId,
+      outcome: 'SUCCESS',
+      after: {
+        workplaceId: item.workplaceId,
+        workplaceName: item.workplaceName,
+        relationshipType: item.relationshipType,
+        source: 'invitation_acceptance',
+        invitationId: params.invitationId,
+      },
+      metadata: {
+        relationshipType: item.relationshipType,
+        invitationId: params.invitationId,
+      },
+    });
+  }
+
+  if (toCopy.length > 0) {
+    await syncMembershipLegacyBranchesFromCanonical(client, params.teamId, params.membershipId, role);
+  }
+
+  return {
+    workplaceId: toCopy[0]?.workplaceId ?? null,
+    workplaceName: toCopy[0]?.workplaceName ?? params.fallbackAssignedBranch ?? null,
+    copiedCount: toCopy.length,
+  };
 }
 
 /**
@@ -289,6 +976,23 @@ export async function renameTeamWorkplace(
     );
     const updated = mapWorkplaceRow(updRes.rows[0]);
     if (previous.name !== updated.name) {
+      // Keep non-OWNER legacy team_memberships branch strings aligned with renamed workplace
+      // while preserving historical audit_events and historical shifts.branch intact.
+      const linkedMembersRes = await client.query<{ id: string; role: string }>(
+        `SELECT DISTINCT tm.id, tm.role
+         FROM membership_workplaces mw
+         JOIN team_memberships tm
+           ON tm.id = mw.membership_id
+          AND tm.team_id = mw.team_id
+         WHERE mw.team_id = $1
+           AND mw.workplace_id = $2
+           AND mw.status = 'ACTIVE'
+           AND UPPER(tm.role) <> 'OWNER'`,
+        [teamId, workplaceId]
+      );
+      for (const mem of linkedMembersRes.rows) {
+        await syncMembershipLegacyBranchesFromCanonical(client, teamId, String(mem.id), String(mem.role).toUpperCase());
+      }
       await recordWorkplaceActivity(client, {
         teamId,
         actorId: actorUserId,
@@ -386,9 +1090,21 @@ interface AffectedFutureShiftRow {
   user_id: string | null;
   invited_email: string | null;
   branch: string | null;
+  workplace_id: string | null;
   department: string;
   start_time: Date;
   end_time: Date;
+}
+
+interface AffectedStaffingRequirementRow {
+  id: string;
+  week_start: Date | string;
+  day_of_week: number;
+  shift_window: string;
+  department: string;
+  required_count: number;
+  branch: string | null;
+  workplace_id: string | null;
 }
 
 function computeFutureShiftSnapshotHash(rows: AffectedFutureShiftRow[]): string {
@@ -401,6 +1117,7 @@ function computeFutureShiftSnapshotHash(rows: AffectedFutureShiftRow[]): string 
         r.status,
         r.user_id || '',
         r.invited_email || '',
+        r.workplace_id || '',
         (r.branch || '').trim().toLowerCase(),
         new Date(r.start_time).toISOString(),
         new Date(r.end_time).toISOString(),
@@ -416,21 +1133,44 @@ async function lockAffectedFutureShifts(
   workplace: WorkplaceRecord
 ): Promise<AffectedFutureShiftRow[]> {
   const res = await client.query<AffectedFutureShiftRow>(
-    `SELECT id, status, user_id, invited_email, branch, department, start_time, end_time
+    `SELECT id, status, user_id, invited_email, branch, workplace_id, department, start_time, end_time
      FROM shifts
      WHERE team_id = $1
        AND start_time > NOW()
-       AND LOWER(btrim(COALESCE(branch, ''))) = $2
+       AND (
+         workplace_id = $2
+         OR (workplace_id IS NULL AND LOWER(btrim(COALESCE(branch, ''))) = $3)
+       )
        AND UPPER(COALESCE(status, '')) <> 'CANCELLED'
      ORDER BY start_time ASC, id ASC
      FOR UPDATE`,
-    [teamId, workplace.nameNormalized]
+    [teamId, workplace.id, workplace.nameNormalized]
+  );
+  return res.rows;
+}
+
+async function listAffectedStaffingRequirements(
+  client: PoolClient,
+  teamId: string,
+  workplace: WorkplaceRecord
+): Promise<AffectedStaffingRequirementRow[]> {
+  const res = await client.query<AffectedStaffingRequirementRow>(
+    `SELECT id, week_start, day_of_week, shift_window, department, required_count, branch, workplace_id
+     FROM weekly_staffing_requirements
+     WHERE team_id = $1
+       AND week_start >= (CURRENT_DATE - INTERVAL '6 days')::date
+       AND (
+         workplace_id = $2
+         OR (workplace_id IS NULL AND LOWER(btrim(COALESCE(branch, ''))) = $3)
+       )
+     ORDER BY week_start ASC, day_of_week ASC, shift_window ASC, department ASC`,
+    [teamId, workplace.id, workplace.nameNormalized]
   );
   return res.rows;
 }
 
 /**
- * Create a deactivation review preview capturing affected future shifts without altering any shift.
+ * Create a deactivation review preview capturing affected future shifts and staffing requirements without altering any shift.
  */
 export async function createWorkplaceDeactivationReview(
   client: PoolClient,
@@ -447,8 +1187,19 @@ export async function createWorkplaceDeactivationReview(
     userId: string | null;
     department: string;
     branch: string | null;
+    workplaceId: string | null;
     startTime: string;
     endTime: string;
+  }>;
+  affectedStaffingRequirements: Array<{
+    id: string;
+    weekStart: string;
+    dayOfWeek: number;
+    shiftWindow: string;
+    department: string;
+    requiredCount: number;
+    branch: string | null;
+    workplaceId: string | null;
   }>;
   activeRelationshipCount: number;
 }> {
@@ -469,6 +1220,7 @@ export async function createWorkplaceDeactivationReview(
   }
 
   const futureShifts = await lockAffectedFutureShifts(client, teamId, workplace);
+  const affectedWsrs = await listAffectedStaffingRequirements(client, teamId, workplace);
   const relCountRes = await client.query<{ cnt: number }>(
     `SELECT COUNT(*)::int AS cnt
      FROM membership_workplaces
@@ -487,6 +1239,7 @@ export async function createWorkplaceDeactivationReview(
     futureShiftsCount: futureShifts.length,
     byStatus,
     activeRelationshipCount,
+    affectedStaffingRequirementsCount: affectedWsrs.length,
   };
 
   const reviewId = crypto.randomUUID();
@@ -529,8 +1282,19 @@ export async function createWorkplaceDeactivationReview(
       userId: s.user_id ? String(s.user_id) : null,
       department: String(s.department),
       branch: s.branch ? String(s.branch) : null,
+      workplaceId: s.workplace_id ? String(s.workplace_id) : null,
       startTime: new Date(s.start_time).toISOString(),
       endTime: new Date(s.end_time).toISOString(),
+    })),
+    affectedStaffingRequirements: affectedWsrs.map((r) => ({
+      id: String(r.id),
+      weekStart: r.week_start instanceof Date ? r.week_start.toISOString().slice(0, 10) : String(r.week_start).slice(0, 10),
+      dayOfWeek: Number(r.day_of_week),
+      shiftWindow: String(r.shift_window),
+      department: String(r.department),
+      requiredCount: Number(r.required_count),
+      branch: r.branch ? String(r.branch) : null,
+      workplaceId: r.workplace_id ? String(r.workplace_id) : null,
     })),
     activeRelationshipCount,
   };
@@ -763,14 +1527,19 @@ export async function applyWorkplaceDeactivationReview(
     const dec = decisionByShift.get(String(s.id))!;
     const decisionType = String(dec.decision) as DeactivationShiftDecision;
     let resultingStatus = String(s.status);
+    let nextWorkplaceId: string | null = s.workplace_id ? String(s.workplace_id) : workplaceId;
+    let nextBranch: string | null = s.branch ? String(s.branch) : workplace.name;
+    let nextUserId: string | null = s.user_id ? String(s.user_id) : null;
 
     if (decisionType === 'REASSIGN_TO_WORKPLACE') {
-      const destName = targetNames.get(String(dec.target_workplace_id))!;
-      await client.query(`UPDATE shifts SET branch = $1, updated_at = NOW() WHERE id = $2 AND team_id = $3`, [
-        destName,
-        s.id,
-        teamId,
-      ]);
+      const destId = String(dec.target_workplace_id);
+      const destName = targetNames.get(destId)!;
+      nextWorkplaceId = destId;
+      nextBranch = destName;
+      await client.query(
+        `UPDATE shifts SET workplace_id = $1, branch = $2, updated_at = NOW() WHERE id = $3 AND team_id = $4`,
+        [destId, destName, s.id, teamId]
+      );
     } else if (decisionType === 'CANCEL_SHIFT') {
       resultingStatus = 'CANCELLED';
       await client.query(`UPDATE shifts SET status = 'CANCELLED', updated_at = NOW() WHERE id = $1 AND team_id = $2`, [
@@ -779,6 +1548,7 @@ export async function applyWorkplaceDeactivationReview(
       ]);
     } else if (decisionType === 'UNASSIGN_AND_REOPEN') {
       resultingStatus = 'OPEN';
+      nextUserId = null;
       await client.query(
         `UPDATE shifts
          SET user_id = NULL, invited_email = NULL, status = 'OPEN', updated_at = NOW()
@@ -793,6 +1563,41 @@ export async function applyWorkplaceDeactivationReview(
        WHERE id = $2 AND team_id = $3`,
       [resultingStatus, dec.id, teamId]
     );
+
+    await recordAuditEvent(client, {
+      teamId,
+      eventType: 'WORKPLACE_DEACTIVATION_DECISION_APPLIED',
+      visibility: 'ADMIN_ONLY',
+      actorUserId,
+      actorRole: 'OWNER',
+      subjectUserId: s.user_id ? String(s.user_id) : null,
+      workplaceId: nextWorkplaceId,
+      workplaceName: nextBranch,
+      shiftId: String(s.id),
+      resourceType: 'shift',
+      resourceId: String(s.id),
+      outcome: 'SUCCESS',
+      reasonCode: decisionType,
+      reasonText: dec.reason ? String(dec.reason) : null,
+      before: {
+        status: s.status,
+        userId: s.user_id,
+        branch: s.branch,
+        workplaceId: s.workplace_id ?? workplaceId,
+      },
+      after: {
+        status: resultingStatus,
+        userId: nextUserId,
+        branch: nextBranch,
+        workplaceId: nextWorkplaceId,
+      },
+      metadata: {
+        reviewId,
+        originalWorkplaceId: workplaceId,
+        originalWorkplaceName: workplace.name,
+        decision: decisionType,
+      },
+    });
   }
 
   const wpUpd = await client.query(
@@ -920,8 +1725,9 @@ export async function getMemberWorkplaceRelationships(
 }
 
 /**
- * Reconcile explicit member workplace relationships (STAFF_PRIMARY, STAFF_AUTHORIZED, MANAGER_SCOPE)
- * without DELETE privilege, without conflating relationship types, and without touching legacy branch columns.
+ * Reconcile explicit member workplace relationships (STAFF_PRIMARY, STAFF_AUTHORIZED, MANAGER_SCOPE),
+ * atomically dual-write legacy team_memberships branch fields (preserving OWNER org-wide scope and
+ * keeping MANAGER_SCOPE strictly separate from staff assignments), and record canonical audit events.
  */
 export async function setMemberWorkplaceRelationships(
   client: PoolClient,
@@ -932,6 +1738,7 @@ export async function setMemberWorkplaceRelationships(
     primaryWorkplaceId?: string | null;
     additionalWorkplaceIds?: string[];
     managerScopeWorkplaceIds?: string[];
+    actorRole?: 'OWNER' | 'MANAGER';
   }
 ): Promise<MemberWorkplaceSummary> {
   const hasPrimary = payload.primaryWorkplaceId !== undefined;
@@ -963,6 +1770,7 @@ export async function setMemberWorkplaceRelationships(
 
   const membershipId = String(memRes.rows[0].id);
   const memberRole = String(memRes.rows[0].role).toUpperCase();
+  const beforeSummary = await getMemberWorkplaceRelationships(client, teamId, targetUserId);
 
   const primaryId = hasPrimary
     ? payload.primaryWorkplaceId === null
@@ -988,18 +1796,16 @@ export async function setMemberWorkplaceRelationships(
     );
   }
 
-  // Enforce separation between primary and additional authorized workplaces (PD-3.2-002).
+  // Enforce separation between primary and additional authorized workplaces in both directions (PD-3.2-002).
   let effectivePrimaryId = primaryId;
   if (effectivePrimaryId === undefined && additionalIds) {
-    const existingPrimaryRes = await client.query<{ workplace_id: string }>(
-      `SELECT workplace_id FROM membership_workplaces
-       WHERE team_id = $1 AND membership_id = $2 AND relationship_type = 'STAFF_PRIMARY' AND status = 'ACTIVE'
-       LIMIT 1`,
-      [teamId, membershipId]
-    );
-    effectivePrimaryId = existingPrimaryRes.rows[0]?.workplace_id ? String(existingPrimaryRes.rows[0].workplace_id) : undefined;
+    effectivePrimaryId = beforeSummary.primaryWorkplace?.workplaceId;
   }
-  if (effectivePrimaryId && additionalIds && additionalIds.includes(effectivePrimaryId)) {
+  const effectiveAdditionalIds =
+    additionalIds !== undefined
+      ? additionalIds
+      : beforeSummary.additionalAuthorizedWorkplaces.map((w) => w.workplaceId);
+  if (effectivePrimaryId && effectiveAdditionalIds.includes(effectivePrimaryId)) {
     throw new WorkplaceServiceError(
       400,
       'DUPLICATE_PRIMARY_WORKPLACE',
@@ -1080,6 +1886,84 @@ export async function setMemberWorkplaceRelationships(
     });
   }
 
+  // Dual-write legacy team_memberships columns inside the exact same transaction.
+  await syncMembershipLegacyBranchesFromCanonical(client, teamId, membershipId, memberRole);
+
+  const afterSummary = await getMemberWorkplaceRelationships(client, teamId, targetUserId);
+  const toRelMap = (summary: MemberWorkplaceSummary) => {
+    const map = new Map<string, MemberWorkplaceRelationshipItem>();
+    if (summary.primaryWorkplace) {
+      map.set(`STAFF_PRIMARY:${summary.primaryWorkplace.workplaceId}`, summary.primaryWorkplace);
+    }
+    for (const item of summary.additionalAuthorizedWorkplaces) {
+      map.set(`STAFF_AUTHORIZED:${item.workplaceId}`, item);
+    }
+    for (const item of summary.managerScopeWorkplaces) {
+      map.set(`MANAGER_SCOPE:${item.workplaceId}`, item);
+    }
+    return map;
+  };
+
+  const beforeMap = toRelMap(beforeSummary);
+  const afterMap = toRelMap(afterSummary);
+  const actorRole = payload.actorRole || 'OWNER';
+
+  for (const [key, item] of afterMap.entries()) {
+    if (!beforeMap.has(key)) {
+      await recordAuditEvent(client, {
+        teamId,
+        eventType: 'WORKPLACE_ACCESS_GRANTED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId,
+        actorRole,
+        subjectUserId: targetUserId,
+        subjectMembershipId: membershipId,
+        workplaceId: item.workplaceId,
+        workplaceName: item.name,
+        resourceType: 'membership_workplace',
+        resourceId: membershipId,
+        outcome: 'SUCCESS',
+        after: {
+          workplaceId: item.workplaceId,
+          workplaceName: item.name,
+          relationshipType: item.relationshipType,
+        },
+        metadata: {
+          relationshipType: item.relationshipType,
+          targetRole: memberRole,
+        },
+      });
+    }
+  }
+
+  for (const [key, item] of beforeMap.entries()) {
+    if (!afterMap.has(key)) {
+      await recordAuditEvent(client, {
+        teamId,
+        eventType: 'WORKPLACE_ACCESS_REVOKED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId,
+        actorRole,
+        subjectUserId: targetUserId,
+        subjectMembershipId: membershipId,
+        workplaceId: item.workplaceId,
+        workplaceName: item.name,
+        resourceType: 'membership_workplace',
+        resourceId: membershipId,
+        outcome: 'SUCCESS',
+        before: {
+          workplaceId: item.workplaceId,
+          workplaceName: item.name,
+          relationshipType: item.relationshipType,
+        },
+        metadata: {
+          relationshipType: item.relationshipType,
+          targetRole: memberRole,
+        },
+      });
+    }
+  }
+
   await recordWorkplaceActivity(client, {
     teamId,
     actorId: actorUserId,
@@ -1094,7 +1978,7 @@ export async function setMemberWorkplaceRelationships(
     },
   });
 
-  return getMemberWorkplaceRelationships(client, teamId, targetUserId);
+  return afterSummary;
 }
 
 async function reconcileRelationshipList(

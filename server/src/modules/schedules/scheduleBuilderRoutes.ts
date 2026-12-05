@@ -21,6 +21,8 @@ import {
   type WorkplaceScope,
   MANAGER_PERMISSION_IDS,
 } from '../auth/authorization.js';
+import { recordAuditEvent } from '../audit/auditService.js';
+import { WorkplaceServiceError, resolveWorkplaceInput } from '../workplaces/workplaceService.js';
 
 export interface ScheduleBuilderRoutesDeps {
   authenticate: RequestHandler;
@@ -364,7 +366,7 @@ export function registerScheduleBuilderRoutes(
           (client) =>
             client.query(
               `SELECT s.id, s.team_id as "teamId", s.role_required as "roleRequired",
-                      s.department, s.branch, s.location, s.rotation_pattern as "rotationPattern",
+                      s.department, s.branch, s.workplace_id as "workplaceId", s.location, s.rotation_pattern as "rotationPattern",
                       s.notes, s.start_time as "startTime", s.end_time as "endTime", s.status,
                       COALESCE(s.needs_coverage, false) as "needsCoverage",
                       COALESCE(s.conflict_flag, false) as "conflictFlag",
@@ -405,9 +407,12 @@ export function registerScheduleBuilderRoutes(
               shiftWindow: 'MORNING' | 'EVENING' | 'NIGHT';
               requiredCount: number;
               department: string;
+              branch: string | null;
+              workplaceId: string | null;
             }>(
               `SELECT day_of_week as "dayIndex", shift_window as "shiftWindow",
-                      required_count as "requiredCount", department
+                      required_count as "requiredCount", department,
+                      branch, workplace_id as "workplaceId"
                FROM weekly_staffing_requirements
                WHERE team_id = $1 AND week_start = $2::date
                  AND ($3::text IS NULL OR department = 'ALL' OR department = $3::text)
@@ -670,7 +675,7 @@ export function registerScheduleBuilderRoutes(
       const hasRequirements = Array.isArray(requirements) && requirements.length > 0;
 
       // Validate and normalize staffing requirements up front (no DB writes).
-      const normalizedReqs: StaffingRequirementRule[] = [];
+      const normalizedReqs: Array<StaffingRequirementRule & { branch?: string | null; workplaceId?: string | null }> = [];
       if (Array.isArray(requirements)) {
         for (const r of requirements) {
           const dayIdx = Number(r?.dayIndex);
@@ -679,6 +684,8 @@ export function registerScheduleBuilderRoutes(
           const dept = String(r?.department || 'ALL').trim() || 'ALL';
           const branchRaw = (r as any)?.branch;
           const branch = typeof branchRaw === 'string' && branchRaw.trim() ? branchRaw.trim() : null;
+          const wpIdRaw = (r as any)?.workplaceId;
+          const workplaceId = typeof wpIdRaw === 'string' && wpIdRaw.trim() ? wpIdRaw.trim() : null;
           if (
             !Number.isInteger(dayIdx) ||
             dayIdx < 0 ||
@@ -697,7 +704,8 @@ export function registerScheduleBuilderRoutes(
             requiredCount: count,
             department: dept,
             ...(branch ? { branch } : {}),
-          } as any);
+            ...(workplaceId ? { workplaceId } : {}),
+          });
         }
       }
 
@@ -865,34 +873,107 @@ export function registerScheduleBuilderRoutes(
             }
           }
 
-          // Apply staffing requirements in the SAME transaction (atomicity fix).
+          // Apply staffing requirements in the SAME transaction with canonical workplace_id dual-write.
           for (const item of normalizedReqs) {
-            await client.query(
-              `INSERT INTO weekly_staffing_requirements
-                 (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, updated_by, updated_at)
-               VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, NOW())
-               ON CONFLICT (team_id, week_start, day_of_week, shift_window, department) WHERE workplace_id IS NULL DO UPDATE
-               SET required_count = EXCLUDED.required_count,
-                   updated_by = EXCLUDED.updated_by,
-                   updated_at = NOW()`,
-              [
-                crypto.randomUUID(),
-                teamId,
-                weekStart,
-                item.dayIndex,
-                item.shiftWindow,
-                item.requiredCount,
-                item.department || 'ALL',
-                (item as any).branch || null,
-                req.user!.id,
-              ]
+            const resolvedWp = await resolveWorkplaceInput(
+              client,
+              teamId,
+              { workplaceId: item.workplaceId ?? null, branch: item.branch ?? null },
+              { requireActive: true }
             );
+            item.workplaceId = resolvedWp.workplaceId;
+            item.branch = resolvedWp.branchName;
+
+            let savedRowId: string | null = null;
+            if (resolvedWp.workplaceId) {
+              const upRes = await client.query<{ id: string }>(
+                `INSERT INTO weekly_staffing_requirements
+                   (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, workplace_id, updated_by, updated_at)
+                 VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, $9, $10, NOW())
+                 ON CONFLICT (team_id, workplace_id, week_start, day_of_week, shift_window, department) WHERE workplace_id IS NOT NULL DO UPDATE
+                 SET required_count = EXCLUDED.required_count,
+                     branch = EXCLUDED.branch,
+                     updated_by = EXCLUDED.updated_by,
+                     updated_at = NOW()
+                 RETURNING id`,
+                [
+                  crypto.randomUUID(),
+                  teamId,
+                  weekStart,
+                  item.dayIndex,
+                  item.shiftWindow,
+                  item.requiredCount,
+                  item.department || 'ALL',
+                  resolvedWp.branchName,
+                  resolvedWp.workplaceId,
+                  req.user!.id,
+                ]
+              );
+              savedRowId = upRes.rows[0]?.id ?? null;
+            } else {
+              const upRes = await client.query<{ id: string }>(
+                `INSERT INTO weekly_staffing_requirements
+                   (id, team_id, week_start, day_of_week, shift_window, required_count, department, branch, workplace_id, updated_by, updated_at)
+                 VALUES ($1, $2, $3::date, $4, $5, $6, $7, $8, NULL, $9, NOW())
+                 ON CONFLICT (team_id, week_start, day_of_week, shift_window, department) WHERE workplace_id IS NULL DO UPDATE
+                 SET required_count = EXCLUDED.required_count,
+                     branch = EXCLUDED.branch,
+                     updated_by = EXCLUDED.updated_by,
+                     updated_at = NOW()
+                 RETURNING id`,
+                [
+                  crypto.randomUUID(),
+                  teamId,
+                  weekStart,
+                  item.dayIndex,
+                  item.shiftWindow,
+                  item.requiredCount,
+                  item.department || 'ALL',
+                  resolvedWp.branchName,
+                  req.user!.id,
+                ]
+              );
+              savedRowId = upRes.rows[0]?.id ?? null;
+            }
+
+            await recordAuditEvent(client, {
+              teamId,
+              eventType: 'STAFFING_REQUIREMENT_UPDATED',
+              visibility: 'ADMIN_ONLY',
+              actorUserId: req.user!.id,
+              actorMembershipId: actor.membershipId ?? null,
+              actorRole: actor.role,
+              workplaceId: resolvedWp.workplaceId,
+              workplaceName: resolvedWp.branchName,
+              resourceType: 'weekly_staffing_requirement',
+              resourceId: savedRowId,
+              outcome: 'SUCCESS',
+              after: {
+                weekStart,
+                dayIndex: item.dayIndex,
+                shiftWindow: item.shiftWindow,
+                department: item.department || 'ALL',
+                requiredCount: item.requiredCount,
+                workplaceId: resolvedWp.workplaceId,
+                branch: resolvedWp.branchName,
+              },
+              correlationId: (req.headers['x-correlation-id'] as string) || null,
+              requestId: (req as any).requestId || null,
+            });
           }
         });
         await markUserWrite(req.user!.id);
       } catch (err: any) {
         if (err?.authz) {
           res.status(err.authz.status || 403).json(err.authz.body);
+          return;
+        }
+        if (err instanceof WorkplaceServiceError) {
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            ...(err.details ? { details: err.details } : {}),
+          });
           return;
         }
         // DB failure - fail closed, no in-memory success fallback.
@@ -1137,7 +1218,7 @@ export function registerScheduleBuilderRoutes(
           if (!authz.ok) throw Object.assign(new Error('AUTHZ_FAIL'), { authz });
 
           const srcRes = await client.query(
-            `SELECT id, team_id, user_id, invited_email, role_required, department, branch, location,
+            `SELECT id, team_id, user_id, invited_email, role_required, department, branch, workplace_id, location,
                     rotation_pattern, notes, start_time, end_time, status
              FROM shifts
              WHERE team_id = $1 AND start_time >= $2::timestamptz AND start_time < $3::timestamptz
@@ -1146,7 +1227,8 @@ export function registerScheduleBuilderRoutes(
           );
 
           const sourceList = srcRes.rows || [];
-          // Verify every source shift is in-org and within actor workplace authority.
+          const resolvedTargets: Array<{ workplaceId: string | null; branchName: string | null }> = [];
+          // Verify every source shift is in-org, within actor workplace authority, and targets an active workplace.
           for (const src of sourceList) {
             if (String(src.team_id) !== teamId) {
               throw Object.assign(new Error('AUTHZ_FAIL'), {
@@ -1155,24 +1237,38 @@ export function registerScheduleBuilderRoutes(
             }
             const denial = assertBranchAccess(authz.scope, src.branch, { resourceLabel: 'source shift' });
             if (denial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: denial.status, body: toAuthorizationHttpFailure(denial) } });
+
+            const resolvedWp = await resolveWorkplaceInput(
+              client,
+              teamId,
+              {
+                workplaceId: src.workplace_id ? String(src.workplace_id) : null,
+                branch: src.workplace_id ? null : (src.branch ? String(src.branch) : null),
+              },
+              { requireActive: true }
+            );
+            const targetDenial = assertBranchAccess(authz.scope, resolvedWp.branchName, { resourceLabel: 'target shift workplace' });
+            if (targetDenial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: targetDenial.status, body: toAuthorizationHttpFailure(targetDenial) } });
+
+            resolvedTargets.push({
+              workplaceId: resolvedWp.workplaceId,
+              branchName: resolvedWp.branchName,
+            });
           }
 
-          // Insert copies only after all source shifts are authorized (atomic, no partial copy).
-          for (const src of sourceList) {
+          // Insert copies only after all source shifts are authorized and active-workplace verified (atomic, no partial copy).
+          for (let i = 0; i < sourceList.length; i++) {
+            const src = sourceList[i];
+            const targetWp = resolvedTargets[i];
             const newId = crypto.randomUUID();
             const newStart = new Date(new Date(src.start_time).getTime() + deltaMs);
             const newEnd = new Date(new Date(src.end_time).getTime() + deltaMs);
             const nextStatus = String(src.status).toUpperCase() === 'OPEN' || !src.user_id ? 'OPEN' : 'DRAFT';
 
-            // Target branch is preserved from source; verify it remains within scope (defense in depth).
-            const targetBranch = src.branch ? String(src.branch).trim() : null;
-            const targetDenial = assertBranchAccess(authz.scope, targetBranch, { resourceLabel: 'target shift workplace' });
-            if (targetDenial) throw Object.assign(new Error('AUTHZ_FAIL'), { authz: { ok: false, status: targetDenial.status, body: toAuthorizationHttpFailure(targetDenial) } });
-
             await client.query(
               `INSERT INTO shifts
-                 (id, team_id, user_id, invited_email, role_required, department, branch, location, rotation_pattern, notes, start_time, end_time, status, updated_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW())`,
+                 (id, team_id, user_id, invited_email, role_required, department, branch, workplace_id, location, rotation_pattern, notes, start_time, end_time, status, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW())`,
               [
                 newId,
                 teamId,
@@ -1180,7 +1276,8 @@ export function registerScheduleBuilderRoutes(
                 src.invited_email || null,
                 src.role_required,
                 src.department,
-                targetBranch,
+                targetWp.branchName,
+                targetWp.workplaceId,
                 src.location || null,
                 src.rotation_pattern,
                 src.notes || null,
@@ -1190,6 +1287,40 @@ export function registerScheduleBuilderRoutes(
               ]
             );
 
+            await recordAuditEvent(client, {
+              teamId,
+              eventType: src.user_id ? 'SHIFT_ASSIGNED' : 'SHIFT_CREATED',
+              visibility: 'PERSONAL_AND_ADMIN',
+              actorUserId: req.user!.id,
+              actorMembershipId: authz.scope.membershipId ?? null,
+              actorRole: authz.scope.role,
+              subjectUserId: src.user_id || null,
+              workplaceId: targetWp.workplaceId,
+              workplaceName: targetWp.branchName,
+              shiftId: newId,
+              resourceType: 'shift',
+              resourceId: newId,
+              outcome: 'SUCCESS',
+              after: {
+                userId: src.user_id || null,
+                roleRequired: src.role_required,
+                department: src.department,
+                branch: targetWp.branchName,
+                workplaceId: targetWp.workplaceId,
+                startTime: newStart.toISOString(),
+                endTime: newEnd.toISOString(),
+                status: nextStatus,
+              },
+              metadata: {
+                copiedFromShiftId: src.id,
+                sourceWeekStart: prevWeekStart,
+                targetWeekStart,
+              },
+              correlationId: (req.headers['x-correlation-id'] as string) || null,
+              requestId: (req as any).requestId || null,
+              idempotencyKey: `shift_copied:${newId}`,
+            });
+
             insertedShifts.push({
               id: newId,
               teamId,
@@ -1197,7 +1328,8 @@ export function registerScheduleBuilderRoutes(
               invitedEmail: src.invited_email || undefined,
               roleRequired: src.role_required,
               department: src.department,
-              branch: targetBranch || undefined,
+              branch: targetWp.branchName || undefined,
+              workplaceId: targetWp.workplaceId,
               location: src.location || undefined,
               rotationPattern: src.rotation_pattern,
               notes: src.notes || undefined,
@@ -1211,6 +1343,14 @@ export function registerScheduleBuilderRoutes(
       } catch (err: any) {
         if (err?.authz) {
           res.status(err.authz.status || 403).json(err.authz.body);
+          return;
+        }
+        if (err instanceof WorkplaceServiceError) {
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            ...(err.details ? { details: err.details } : {}),
+          });
           return;
         }
         console.error('POST schedule-builder/copy-previous failed:', err?.message || err);

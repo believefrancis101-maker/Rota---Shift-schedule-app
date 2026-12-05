@@ -11,7 +11,7 @@ import {
   createTeamWorkplace,
   createWorkplaceDeactivationReview,
   getMemberWorkplaceRelationships,
-  listTeamWorkplaces,
+  listScopedWorkplacesForActor,
   recordWorkplaceDeactivationShiftDecisions,
   renameTeamWorkplace,
   setMemberWorkplaceRelationships,
@@ -116,13 +116,20 @@ export function registerWorkplaceRoutes(app: Express, deps: WorkplaceRoutesDeps)
   const { authenticate, enforceTenantIsolation, requireActiveWorkspace, requireOrgAccess, markUserWrite } = deps;
   const ownerGuard = requireOrgAccess({ allowedRoles: ['OWNER'] });
 
+  const memberReadGuard = requireOrgAccess({ allowedRoles: ['OWNER', 'MANAGER', 'STAFF'] });
+
   app.get(
     '/api/teams/:teamId/workplaces',
     authenticate,
     enforceTenantIsolation,
-    ownerGuard,
+    memberReadGuard,
     async (req: Request, res: Response): Promise<void> => {
       const teamId = req.params.teamId;
+      const orgScope = (req as any).orgScope;
+      if (!orgScope) {
+        res.status(403).json({ error: 'Organisation scope is required.', code: 'MEMBERSHIP_NOT_FOUND' });
+        return;
+      }
       const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
       let statusFilter: WorkplaceStatus | undefined;
       if (rawStatus) {
@@ -135,7 +142,7 @@ export function registerWorkplaceRoutes(app: Express, deps: WorkplaceRoutesDeps)
 
       try {
         const result = await withTenantPgClient(teamId, (client) =>
-          listTeamWorkplaces(client, teamId, { status: statusFilter })
+          listScopedWorkplacesForActor(client, teamId, orgScope, { status: statusFilter })
         );
         res.json(result);
       } catch (err) {
