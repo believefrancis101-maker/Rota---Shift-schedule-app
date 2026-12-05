@@ -9,6 +9,10 @@
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:db": "vitest run --workspace vitest.db.config.ts --no-file-parallelism --maxWorkers=1 --minWorkers=1",
+    "test:payments-db": "vitest run --config vitest.payments.config.ts",
+    "test:all": "npm run test && npm run test:db",
+    "test:db:repeat": "npm run test:db && npm run test:db",
     "db:migrate": "tsx src/db/migrator.ts",
     "db:check": "tsx src/db/migrator.ts --check",
     "seed": "tsx seeds/seed-activity.ts"
