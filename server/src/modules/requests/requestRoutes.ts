@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import { sql } from 'kysely';
 import { withTenantPgClient, withTenantTransaction } from '../../config/db.js';
 import { canAccessBranch, type WorkplaceScope } from '../auth/authorization.js';
+import { recordAuditEvent, recordAuditEventInKysely } from '../audit/auditService.js';
 import {
   doesShiftConflictWithAvailability,
   doesShiftOverlapTimeOff,
@@ -499,13 +500,15 @@ async function resolveDbMemberInfo(
       companyStaffId: string | null;
       role: string;
       membershipStatus: string;
+      assignedBranch: string | null;
     }>(
       `SELECT u.name,
               tm.id as "membershipId",
               tm.rota_employee_id as "rotaEmployeeId",
               tm.company_staff_id as "companyStaffId",
               tm.role,
-              tm.membership_status as "membershipStatus"
+              tm.membership_status as "membershipStatus",
+              tm.assigned_branch as "assignedBranch"
        FROM users u
        JOIN team_memberships tm ON tm.user_id = u.id AND tm.team_id = $1
        WHERE u.id = $2
@@ -521,6 +524,7 @@ async function resolveDbMemberInfo(
         membershipId: res.rows[0].membershipId,
         rotaEmployeeId: res.rows[0].rotaEmployeeId,
         companyStaffId: res.rows[0].companyStaffId,
+        assignedBranch: res.rows[0].assignedBranch ?? null,
       };
     }
   } catch {
@@ -536,6 +540,7 @@ async function resolveDbMemberInfo(
     membershipId: fallback.membershipId,
     rotaEmployeeId: fallback.rotaEmployeeId,
     companyStaffId: fallback.companyStaffId,
+    assignedBranch: scope.assignedBranch ?? null,
   };
 }
 
@@ -1646,8 +1651,8 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       };
 
       try {
-        await withTenantPgClient(teamId, (client) =>
-          client.query(
+        await withTenantPgClient(teamId, async (client) => {
+          await client.query(
             `INSERT INTO availability_change_requests
                (id, team_id, user_id, membership_id, effective_from, effective_to, requested_days,
                 previous_snapshot, reason, status, idempotency_key)
@@ -1664,8 +1669,34 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
               cleanReason,
               idempotencyKey || null,
             ]
-          )
-        );
+          );
+          await recordAuditEvent(client, {
+            teamId,
+            eventType: 'AVAILABILITY_SUBMITTED',
+            visibility: 'PERSONAL_AND_ADMIN',
+            actorUserId: req.user!.id,
+            actorMembershipId: memberInfo.membershipId || null,
+            actorRole: memberInfo.role,
+            subjectUserId: req.user!.id,
+            subjectMembershipId: memberInfo.membershipId || null,
+            workplaceName: memberInfo.assignedBranch ?? null,
+            resourceType: 'availability_change_request',
+            resourceId: requestId,
+            outcome: 'SUCCESS',
+            reasonText: cleanReason || null,
+            after: {
+              status: 'PENDING',
+              effectiveFrom,
+              effectiveTo: cleanEffectiveTo,
+              conflictingShiftCount: conflictingShifts.length,
+            },
+            correlationId: (req.headers['x-correlation-id'] as string) || null,
+            requestId: (req as any).requestId || null,
+            idempotencyKey: idempotencyKey
+              ? `avail_submit:${req.user!.id}:${idempotencyKey}`
+              : `avail_submit:${requestId}`,
+          });
+        });
         await markUserWrite(req.user!.id);
       } catch (err: any) {
         if (!isInMemoryFallbackAllowed()) {
@@ -1751,15 +1782,46 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       }
 
       try {
-        await withTenantPgClient(teamId, (client) =>
-          client.query(
+        await withTenantPgClient(teamId, async (client) => {
+          const upd = await client.query(
             `UPDATE availability_change_requests SET status = 'WITHDRAWN', updated_at = NOW()
-             WHERE id = $1 AND team_id = $2`,
+             WHERE id = $1 AND team_id = $2 AND status IN ('PENDING', 'CLARIFICATION_REQUESTED')
+             RETURNING id, user_id, membership_id`,
             [requestId, teamId]
-          )
-        );
+          );
+          if ((upd.rowCount ?? 0) === 1) {
+            const memRes = await client.query(
+              `SELECT assigned_branch FROM team_memberships WHERE team_id = $1 AND user_id = $2 LIMIT 1`,
+              [teamId, req.user!.id]
+            );
+            await recordAuditEvent(client, {
+              teamId,
+              eventType: 'REQUEST_WITHDRAWN',
+              visibility: 'PERSONAL_AND_ADMIN',
+              actorUserId: req.user!.id,
+              actorMembershipId: upd.rows[0].membership_id ?? (req as any).orgScope?.membershipId ?? null,
+              actorRole: (req as any).orgScope?.role ?? req.user!.role,
+              subjectUserId: req.user!.id,
+              subjectMembershipId: upd.rows[0].membership_id ?? null,
+              workplaceName: memRes.rows[0]?.assigned_branch ?? null,
+              resourceType: 'availability_change_request',
+              resourceId: requestId,
+              outcome: 'SUCCESS',
+              before: { status: existing.status },
+              after: { status: 'WITHDRAWN' },
+              correlationId: (req.headers['x-correlation-id'] as string) || null,
+              requestId: (req as any).requestId || null,
+              idempotencyKey: `avail_withdraw:${requestId}`,
+            });
+          }
+        });
         await markUserWrite(req.user!.id);
-      } catch { }
+      } catch {
+        if (!isInMemoryFallbackAllowed()) {
+          res.status(503).json({ error: 'Database unavailable.' });
+          return;
+        }
+      }
 
       const memList = deps.inMemoryAvailabilityRequestsByTeam.get(teamId) || [];
       deps.inMemoryAvailabilityRequestsByTeam.set(
@@ -1965,6 +2027,48 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
             .where('id', '=', requestId)
             .where('team_id', '=', teamId)
             .execute();
+
+          const subjectMem = await trx
+            .selectFrom('team_memberships')
+            .select(['id', 'assigned_branch'])
+            .where('team_id', '=', teamId)
+            .where('user_id', '=', clientRes.user_id)
+            .executeTakeFirst();
+
+          const reviewEventType =
+            targetStatus === 'APPROVED'
+              ? 'REQUEST_APPROVED'
+              : targetStatus === 'REJECTED'
+                ? 'REQUEST_REJECTED'
+                : 'REQUEST_CLARIFICATION_REQUESTED';
+
+          await recordAuditEventInKysely(trx, {
+            teamId,
+            eventType: reviewEventType,
+            visibility: 'PERSONAL_AND_ADMIN',
+            actorUserId: req.user!.id,
+            actorMembershipId: reviewerInfo.membershipId || (req as any).orgScope?.membershipId || null,
+            actorRole: reviewerInfo.role || (req as any).orgScope?.role || req.user!.role,
+            subjectUserId: String(clientRes.user_id),
+            subjectMembershipId: subjectMem?.id ?? clientRes.membership_id ?? null,
+            workplaceName: subjectMem?.assigned_branch ?? null,
+            resourceType: 'availability_change_request',
+            resourceId: requestId,
+            outcome: targetStatus === 'REJECTED' ? 'DENIED' : 'SUCCESS',
+            reasonText: (targetStatus === 'CLARIFICATION_REQUESTED' ? promptText : commentText) || null,
+            before: { status: clientRes.status },
+            after: { status: targetStatus },
+            metadata: {
+              requestKind: 'AVAILABILITY',
+              decision: cleanDecision,
+            },
+            correlationId: (req.headers['x-correlation-id'] as string) || null,
+            requestId: (req as any).requestId || null,
+            idempotencyKey:
+              targetStatus !== 'CLARIFICATION_REQUESTED'
+                ? `avail_review:${requestId}:${targetStatus}`
+                : null,
+          });
         });
         await markUserWrite(req.user!.id);
       } catch (err: any) {
@@ -2429,8 +2533,8 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       };
 
       try {
-        await withTenantPgClient(teamId, (client) =>
-          client.query(
+        await withTenantPgClient(teamId, async (client) => {
+          await client.query(
             `INSERT INTO time_off_requests
                (id, team_id, user_id, membership_id, start_date, end_date, is_partial_day,
                 start_time, end_time, leave_type, reason, explanation, status, idempotency_key)
@@ -2450,8 +2554,37 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
               cleanExplanation || null,
               idempotencyKey || null,
             ]
-          )
-        );
+          );
+          await recordAuditEvent(client, {
+            teamId,
+            eventType: 'TIME_OFF_REQUESTED',
+            visibility: 'PERSONAL_AND_ADMIN',
+            actorUserId: req.user!.id,
+            actorMembershipId: memberInfo.membershipId || null,
+            actorRole: memberInfo.role,
+            subjectUserId: req.user!.id,
+            subjectMembershipId: memberInfo.membershipId || null,
+            workplaceName: memberInfo.assignedBranch ?? null,
+            resourceType: 'time_off_request',
+            resourceId: reqId,
+            outcome: 'SUCCESS',
+            reasonCode: cleanLeaveType,
+            reasonText: cleanReason || null,
+            after: {
+              status: 'PENDING',
+              startDate,
+              endDate,
+              isPartialDay: partial,
+              leaveType: cleanLeaveType,
+              conflictingShiftCount: conflictingShifts.length,
+            },
+            correlationId: (req.headers['x-correlation-id'] as string) || null,
+            requestId: (req as any).requestId || null,
+            idempotencyKey: idempotencyKey
+              ? `timeoff_submit:${req.user!.id}:${idempotencyKey}`
+              : `timeoff_submit:${reqId}`,
+          });
+        });
         await markUserWrite(req.user!.id);
       } catch {
         if (!isInMemoryFallbackAllowed()) {
@@ -2540,15 +2673,46 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       }
 
       try {
-        await withTenantPgClient(teamId, (client) =>
-          client.query(
+        await withTenantPgClient(teamId, async (client) => {
+          const upd = await client.query(
             `UPDATE time_off_requests SET status = 'WITHDRAWN', withdrawn_at = NOW(), updated_at = NOW()
-             WHERE id = $1 AND team_id = $2`,
+             WHERE id = $1 AND team_id = $2 AND status IN ('PENDING', 'CLARIFICATION_REQUESTED')
+             RETURNING id, user_id, membership_id`,
             [requestId, teamId]
-          )
-        );
+          );
+          if ((upd.rowCount ?? 0) === 1) {
+            const memRes = await client.query(
+              `SELECT assigned_branch FROM team_memberships WHERE team_id = $1 AND user_id = $2 LIMIT 1`,
+              [teamId, req.user!.id]
+            );
+            await recordAuditEvent(client, {
+              teamId,
+              eventType: 'REQUEST_WITHDRAWN',
+              visibility: 'PERSONAL_AND_ADMIN',
+              actorUserId: req.user!.id,
+              actorMembershipId: upd.rows[0].membership_id ?? (req as any).orgScope?.membershipId ?? null,
+              actorRole: (req as any).orgScope?.role ?? req.user!.role,
+              subjectUserId: req.user!.id,
+              subjectMembershipId: upd.rows[0].membership_id ?? null,
+              workplaceName: memRes.rows[0]?.assigned_branch ?? null,
+              resourceType: 'time_off_request',
+              resourceId: requestId,
+              outcome: 'SUCCESS',
+              before: { status: existing.status },
+              after: { status: 'WITHDRAWN' },
+              correlationId: (req.headers['x-correlation-id'] as string) || null,
+              requestId: (req as any).requestId || null,
+              idempotencyKey: `timeoff_withdraw:${requestId}`,
+            });
+          }
+        });
         await markUserWrite(req.user!.id);
-      } catch { }
+      } catch {
+        if (!isInMemoryFallbackAllowed()) {
+          res.status(503).json({ error: 'Database unavailable.' });
+          return;
+        }
+      }
 
       const list = deps.inMemoryTimeOffByTeam.get(teamId) || [];
       deps.inMemoryTimeOffByTeam.set(
@@ -2606,16 +2770,48 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
       }
 
       try {
-        await withTenantPgClient(teamId, (client) =>
-          client.query(
+        await withTenantPgClient(teamId, async (client) => {
+          const upd = await client.query(
             `UPDATE time_off_requests
              SET cancellation_status = 'REQUESTED', cancellation_reason = $1, updated_at = NOW()
-             WHERE id = $2 AND team_id = $3`,
+             WHERE id = $2 AND team_id = $3 AND status = 'APPROVED'
+             RETURNING id, membership_id`,
             [reasonText, requestId, teamId]
-          )
-        );
+          );
+          if ((upd.rowCount ?? 0) === 1) {
+            const memRes = await client.query(
+              `SELECT assigned_branch FROM team_memberships WHERE team_id = $1 AND user_id = $2 LIMIT 1`,
+              [teamId, req.user!.id]
+            );
+            await recordAuditEvent(client, {
+              teamId,
+              eventType: 'TIME_OFF_CANCELLATION_REQUESTED',
+              visibility: 'PERSONAL_AND_ADMIN',
+              actorUserId: req.user!.id,
+              actorMembershipId: upd.rows[0].membership_id ?? (req as any).orgScope?.membershipId ?? null,
+              actorRole: (req as any).orgScope?.role ?? req.user!.role,
+              subjectUserId: req.user!.id,
+              subjectMembershipId: upd.rows[0].membership_id ?? null,
+              workplaceName: memRes.rows[0]?.assigned_branch ?? null,
+              resourceType: 'time_off_request',
+              resourceId: requestId,
+              outcome: 'SUCCESS',
+              reasonText,
+              before: { status: existing.status, cancellationStatus: existing.cancellationStatus ?? null },
+              after: { status: existing.status, cancellationStatus: 'REQUESTED' },
+              correlationId: (req.headers['x-correlation-id'] as string) || null,
+              requestId: (req as any).requestId || null,
+              idempotencyKey: `timeoff_cancel_req:${requestId}`,
+            });
+          }
+        });
         await markUserWrite(req.user!.id);
-      } catch { }
+      } catch {
+        if (!isInMemoryFallbackAllowed()) {
+          res.status(503).json({ error: 'Database unavailable.' });
+          return;
+        }
+      }
 
       const list = deps.inMemoryTimeOffByTeam.get(teamId) || [];
       deps.inMemoryTimeOffByTeam.set(
@@ -2759,11 +2955,13 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
               });
             }
             const now = new Date();
+            const nextStatus = cleanDecision === 'APPROVE_CANCELLATION' ? 'CANCELLED' : 'APPROVED';
+            const nextCancellationStatus = cleanDecision === 'APPROVE_CANCELLATION' ? 'APPROVED' : 'REJECTED';
             await trx
               .updateTable('time_off_requests')
               .set({
-                status: cleanDecision === 'APPROVE_CANCELLATION' ? 'CANCELLED' : 'APPROVED',
-                cancellation_status: cleanDecision === 'APPROVE_CANCELLATION' ? 'APPROVED' : 'REJECTED',
+                status: nextStatus,
+                cancellation_status: nextCancellationStatus,
                 cancellation_reviewed_by: req.user!.id,
                 cancellation_decision_at: now,
                 manager_comment: commentText || row.manager_comment,
@@ -2772,6 +2970,38 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
               .where('id', '=', requestId)
               .where('team_id', '=', teamId)
               .execute();
+
+            const subjectMem = await trx
+              .selectFrom('team_memberships')
+              .select(['id', 'assigned_branch'])
+              .where('team_id', '=', teamId)
+              .where('user_id', '=', row.user_id)
+              .executeTakeFirst();
+
+            await recordAuditEventInKysely(trx, {
+              teamId,
+              eventType:
+                cleanDecision === 'APPROVE_CANCELLATION'
+                  ? 'TIME_OFF_CANCELLATION_APPROVED'
+                  : 'TIME_OFF_CANCELLATION_REJECTED',
+              visibility: 'PERSONAL_AND_ADMIN',
+              actorUserId: req.user!.id,
+              actorMembershipId: reviewerInfo.membershipId || (req as any).orgScope?.membershipId || null,
+              actorRole: reviewerInfo.role || (req as any).orgScope?.role || req.user!.role,
+              subjectUserId: String(row.user_id),
+              subjectMembershipId: subjectMem?.id ?? row.membership_id ?? null,
+              workplaceName: subjectMem?.assigned_branch ?? null,
+              resourceType: 'time_off_request',
+              resourceId: requestId,
+              outcome: cleanDecision === 'APPROVE_CANCELLATION' ? 'SUCCESS' : 'DENIED',
+              reasonText: commentText || null,
+              before: { status: row.status, cancellationStatus: row.cancellation_status },
+              after: { status: nextStatus, cancellationStatus: nextCancellationStatus },
+              metadata: { requestKind: 'TIME_OFF_CANCELLATION', decision: cleanDecision },
+              correlationId: (req.headers['x-correlation-id'] as string) || null,
+              requestId: (req as any).requestId || null,
+              idempotencyKey: `timeoff_cancel_review:${requestId}:${cleanDecision}`,
+            });
             return;
           }
 
@@ -2800,6 +3030,45 @@ export function registerAvailabilityAndTimeOffRoutes(app: Express, deps: Request
             .where('id', '=', requestId)
             .where('team_id', '=', teamId)
             .execute();
+
+          const subjectMem = await trx
+            .selectFrom('team_memberships')
+            .select(['id', 'assigned_branch'])
+            .where('team_id', '=', teamId)
+            .where('user_id', '=', row.user_id)
+            .executeTakeFirst();
+
+          const reviewEventType =
+            targetStatus === 'APPROVED'
+              ? 'REQUEST_APPROVED'
+              : targetStatus === 'REJECTED'
+                ? 'REQUEST_REJECTED'
+                : 'REQUEST_CLARIFICATION_REQUESTED';
+
+          await recordAuditEventInKysely(trx, {
+            teamId,
+            eventType: reviewEventType,
+            visibility: 'PERSONAL_AND_ADMIN',
+            actorUserId: req.user!.id,
+            actorMembershipId: reviewerInfo.membershipId || (req as any).orgScope?.membershipId || null,
+            actorRole: reviewerInfo.role || (req as any).orgScope?.role || req.user!.role,
+            subjectUserId: String(row.user_id),
+            subjectMembershipId: subjectMem?.id ?? row.membership_id ?? null,
+            workplaceName: subjectMem?.assigned_branch ?? null,
+            resourceType: 'time_off_request',
+            resourceId: requestId,
+            outcome: targetStatus === 'REJECTED' ? 'DENIED' : 'SUCCESS',
+            reasonText: (targetStatus === 'CLARIFICATION_REQUESTED' ? promptText : commentText) || null,
+            before: { status: row.status },
+            after: { status: targetStatus },
+            metadata: { requestKind: 'TIME_OFF', decision: cleanDecision },
+            correlationId: (req.headers['x-correlation-id'] as string) || null,
+            requestId: (req as any).requestId || null,
+            idempotencyKey:
+              targetStatus !== 'CLARIFICATION_REQUESTED'
+                ? `timeoff_review:${requestId}:${targetStatus}`
+                : null,
+          });
         });
         await markUserWrite(req.user!.id);
       } catch (err: any) {

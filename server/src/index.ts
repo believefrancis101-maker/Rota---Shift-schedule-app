@@ -29,7 +29,8 @@ import { registerScheduleBuilderRoutes } from './modules/schedules/scheduleBuild
 import { registerWorkplaceRoutes } from './modules/workplaces/workplaceRoutes.js';
 import { registerReconciliationRoutes } from './modules/workplaces/reconciliationRoutes.js';
 import { registerAuditRoutes } from './modules/audit/auditRoutes.js';
-import { recordAuditEvent } from './modules/audit/auditService.js';
+import { startAuditExportWorkerLoop } from './modules/audit/auditExportService.js';
+import { recordAuditEvent, recordAuditEventInKysely } from './modules/audit/auditService.js';
 import {
   calculateProration,
   PLANS,
@@ -88,6 +89,7 @@ const PORT = process.env.PORT || 4000;
 
 app.use((req: Request, res: Response, next: NextFunction) => {
   const requestId = (req.headers['x-request-id'] as string) || crypto.randomUUID();
+  (req as any).requestId = requestId;
   res.setHeader('X-Request-Id', requestId);
   const startTime = Date.now();
 
@@ -1499,6 +1501,33 @@ async function insertAcceptedMembership(
       }
     }
   }
+
+  await recordAuditEvent(client, {
+    teamId: params.teamId,
+    eventType: 'INVITATION_ACCEPTED',
+    visibility: 'PERSONAL_AND_ADMIN',
+    actorUserId: params.userId,
+    actorMembershipId: membershipId ?? null,
+    actorRole: params.role,
+    subjectUserId: params.userId,
+    subjectMembershipId: membershipId ?? null,
+    workplaceName: params.assignedBranch,
+    resourceType: 'team_invitation',
+    resourceId: params.invitationId,
+    outcome: 'SUCCESS',
+    before: { status: 'PENDING' },
+    after: {
+      status: 'ACCEPTED',
+      role: params.role,
+      assignedBranch: params.assignedBranch,
+      authorizedBranches: params.authorizedBranches,
+      managerPermissionsConfigured: configureManagerNow,
+    },
+    metadata: {
+      invitedBy: params.invitedBy,
+    },
+    idempotencyKey: `invite_accepted:${params.invitationId}`,
+  });
 
   return {
     membershipId,
@@ -3672,6 +3701,32 @@ app.post('/api/teams/:teamId/invites', authenticate, enforceTenantIsolation, req
             )
             .execute();
         }
+
+        await recordAuditEventInKysely(trx, {
+          teamId,
+          eventType: 'INVITATION_CREATED',
+          visibility: 'ADMIN_ONLY',
+          actorUserId: req.user!.id,
+          actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+          actorRole: (req as any).orgScope?.role ?? req.user!.role,
+          workplaceName: cleanAssignedBranch,
+          resourceType: 'team_invitation',
+          resourceId: invite.inviteId,
+          outcome: 'SUCCESS',
+          after: {
+            role: parse.data.role,
+            assignedBranch: cleanAssignedBranch,
+            authorizedBranches: cleanAuthorizedBranches.length > 0 ? cleanAuthorizedBranches : null,
+            managerPermissionsConfigured: configuredManagerInvite,
+            status: 'PENDING',
+          },
+          metadata: {
+            configuredPermissionCount: configuredPermissions.length,
+          },
+          correlationId: (req.headers['x-correlation-id'] as string) || null,
+          requestId: (req as any).requestId || null,
+          idempotencyKey: `invite_created:${invite.inviteId}`,
+        });
       });
     } catch (dbErr: any) {
       if (dbErr?.code === '23505') {
@@ -3822,16 +3877,38 @@ app.post('/api/teams/:teamId/invites/:inviteId/cancel', authenticate, enforceTen
   const { teamId, inviteId } = req.params;
   let updated = false;
   try {
-    const dbRes = await withTenantTransaction(teamId, (trx) =>
-      trx
+    const cancelledInvite = await withTenantTransaction(teamId, async (trx) => {
+      const row = await trx
         .updateTable('team_invitations')
         .set({ status: 'CANCELLED' })
         .where('team_id', '=', teamId)
         .where('id', '=', inviteId)
         .where('status', '=', 'PENDING')
-        .executeTakeFirst()
-    );
-    updated = Number(dbRes.numUpdatedRows || 0) > 0;
+        .returning(['id', 'role', 'assigned_branch'])
+        .executeTakeFirst();
+
+      if (row) {
+        await recordAuditEventInKysely(trx, {
+          teamId,
+          eventType: 'INVITATION_CANCELLED',
+          visibility: 'ADMIN_ONLY',
+          actorUserId: req.user!.id,
+          actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+          actorRole: (req as any).orgScope?.role ?? req.user!.role,
+          workplaceName: row.assigned_branch ?? null,
+          resourceType: 'team_invitation',
+          resourceId: inviteId,
+          outcome: 'SUCCESS',
+          before: { status: 'PENDING', role: row.role },
+          after: { status: 'CANCELLED', role: row.role },
+          correlationId: (req.headers['x-correlation-id'] as string) || null,
+          requestId: (req as any).requestId || null,
+          idempotencyKey: `invite_cancelled:${inviteId}`,
+        });
+      }
+      return row;
+    });
+    updated = Boolean(cancelledInvite);
   } catch {
     if (!isInMemoryFallbackAllowed()) {
       res.status(503).json({ error: 'Database unavailable.' });
@@ -5446,8 +5523,8 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
   try {
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const dbUserId = resolved.assignedUserId && uuidRegex.test(resolved.assignedUserId) ? resolved.assignedUserId : null;
-    await withTenantTransaction(teamId, (trx) =>
-      trx
+    await withTenantTransaction(teamId, async (trx) => {
+      await trx
         .insertInto('shifts')
         .values({
           id: shiftId,
@@ -5465,10 +5542,43 @@ app.post('/api/teams/:teamId/shifts', authenticate, enforceTenantIsolation, requ
           status: parse.data.status,
           updated_at: new Date(),
         })
-        .execute()
-    );
+        .execute();
+
+      await recordAuditEventInKysely(trx, {
+        teamId,
+        eventType: dbUserId ? 'SHIFT_ASSIGNED' : 'SHIFT_CREATED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId: req.user!.id,
+        actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+        actorRole: (req as any).orgScope?.role ?? req.user!.role,
+        subjectUserId: dbUserId,
+        subjectMembershipId: resolved.assignedMembershipId ?? null,
+        workplaceName: parse.data.branch || null,
+        shiftId,
+        resourceType: 'shift',
+        resourceId: shiftId,
+        outcome: 'SUCCESS',
+        after: {
+          userId: dbUserId,
+          roleRequired: parse.data.roleRequired,
+          department: parse.data.department,
+          branch: parse.data.branch || null,
+          location: parse.data.location || null,
+          startTime: new Date(parse.data.startTime).toISOString(),
+          endTime: new Date(parse.data.endTime).toISOString(),
+          status: parse.data.status,
+        },
+        correlationId: (req.headers['x-correlation-id'] as string) || null,
+        requestId: (req as any).requestId || null,
+        idempotencyKey: `shift_created:${shiftId}`,
+      });
+    });
     await markUserWrite(req.user!.id);
   } catch (err: any) {
+    if (err?.httpStatus) {
+      res.status(err.httpStatus).json({ error: err.message });
+      return;
+    }
     if (err?.code === '23514') {
       res.status(403).json({ error: err.message || 'Shift assignment violates organization or workplace integrity.' });
       return;
@@ -5594,8 +5704,17 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
   try {
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const dbUserId = resolved.assignedUserId && uuidRegex.test(resolved.assignedUserId) ? resolved.assignedUserId : null;
-    await withTenantPgClient(teamId, (client) =>
-      client.query(
+    await withTenantPgClient(teamId, async (client) => {
+      const beforeRes = await client.query(
+        `SELECT id, user_id, role_required, department, branch, location, status, notes, start_time, end_time
+         FROM shifts
+         WHERE id = $1 AND team_id = $2
+         FOR UPDATE`,
+        [shiftId, teamId]
+      );
+      const prev = beforeRes.rows[0] || null;
+
+      const upd = await client.query(
         `UPDATE shifts SET
           role_required = COALESCE($1, role_required),
           department = COALESCE($2, department),
@@ -5608,7 +5727,8 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
           start_time = COALESCE($12::timestamptz, start_time),
           end_time = COALESCE($13::timestamptz, end_time),
           updated_at = NOW()
-         WHERE id = $9 AND team_id = $10`,
+         WHERE id = $9 AND team_id = $10
+         RETURNING id, user_id, role_required, department, branch, location, status, notes, start_time, end_time`,
         [
           updates.roleRequired || null,
           updates.department || null,
@@ -5624,10 +5744,70 @@ app.patch('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsola
           updates.startTime || null,
           updates.endTime || null,
         ]
-      )
-    );
+      );
+
+      if ((upd.rowCount ?? 0) === 1 && prev) {
+        const next = upd.rows[0];
+        const prevUserId = prev.user_id ?? null;
+        const nextUserId = next.user_id ?? null;
+        const eventType =
+          !prevUserId && nextUserId
+            ? 'SHIFT_ASSIGNED'
+            : prevUserId && !nextUserId
+              ? 'SHIFT_UNASSIGNED'
+              : prevUserId && nextUserId && prevUserId !== nextUserId
+                ? 'SHIFT_REASSIGNED'
+                : 'SHIFT_EDITED';
+
+        await recordAuditEvent(client, {
+          teamId,
+          eventType,
+          visibility: 'PERSONAL_AND_ADMIN',
+          actorUserId: req.user!.id,
+          actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+          actorRole: (req as any).orgScope?.role ?? req.user!.role,
+          subjectUserId: nextUserId ?? prevUserId,
+          subjectMembershipId: resolved.assignedMembershipId ?? null,
+          workplaceName: next.branch ?? prev.branch ?? null,
+          shiftId,
+          resourceType: 'shift',
+          resourceId: shiftId,
+          outcome: 'SUCCESS',
+          before: {
+            userId: prevUserId,
+            roleRequired: prev.role_required,
+            department: prev.department,
+            branch: prev.branch ?? null,
+            location: prev.location ?? null,
+            status: prev.status,
+            startTime: prev.start_time ? new Date(prev.start_time).toISOString() : null,
+            endTime: prev.end_time ? new Date(prev.end_time).toISOString() : null,
+          },
+          after: {
+            userId: nextUserId,
+            roleRequired: next.role_required,
+            department: next.department,
+            branch: next.branch ?? null,
+            location: next.location ?? null,
+            status: next.status,
+            startTime: next.start_time ? new Date(next.start_time).toISOString() : null,
+            endTime: next.end_time ? new Date(next.end_time).toISOString() : null,
+          },
+          metadata: {
+            previousUserId: prevUserId,
+            nextUserId,
+          },
+          correlationId: (req.headers['x-correlation-id'] as string) || null,
+          requestId: (req as any).requestId || null,
+        });
+      }
+    });
     await markUserWrite(req.user!.id);
   } catch (err: any) {
+    if (err?.httpStatus) {
+      res.status(err.httpStatus).json({ error: err.message });
+      return;
+    }
     if (err?.code === '23514') {
       res.status(403).json({ error: err.message || 'Shift assignment violates organization or workplace integrity.' });
       return;
@@ -5684,9 +5864,48 @@ app.delete('/api/teams/:teamId/shifts/:shiftId', authenticate, enforceTenantIsol
       if (existingBranch === undefined) { res.status(404).json({ error: 'Shift not found.' }); return; }
       if (!isBranchAllowedForScope(existingBranch, actorScope as any)) { res.status(403).json({ error: 'Workplace access denied for this shift.' }); return; }
     }
-    await withTenantTransaction(teamId, (trx) =>
-      trx.deleteFrom('shifts').where('id', '=', shiftId).where('team_id', '=', teamId).execute()
-    );
+    await withTenantTransaction(teamId, async (trx) => {
+      const prev = await trx
+        .selectFrom('shifts')
+        .select(['id', 'user_id', 'role_required', 'department', 'branch', 'location', 'status', 'start_time', 'end_time'])
+        .where('id', '=', shiftId)
+        .where('team_id', '=', teamId)
+        .forUpdate()
+        .executeTakeFirst();
+
+      if (!prev) return;
+
+      await trx.deleteFrom('shifts').where('id', '=', shiftId).where('team_id', '=', teamId).execute();
+
+      await recordAuditEventInKysely(trx, {
+        teamId,
+        eventType: 'SHIFT_DELETED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId: req.user!.id,
+        actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+        actorRole: (req as any).orgScope?.role ?? req.user!.role,
+        subjectUserId: prev.user_id ?? null,
+        workplaceName: prev.branch ?? null,
+        shiftId,
+        resourceType: 'shift',
+        resourceId: shiftId,
+        outcome: 'SUCCESS',
+        before: {
+          userId: prev.user_id ?? null,
+          roleRequired: prev.role_required,
+          department: prev.department,
+          branch: prev.branch ?? null,
+          location: prev.location ?? null,
+          status: prev.status,
+          startTime: prev.start_time ? new Date(prev.start_time).toISOString() : null,
+          endTime: prev.end_time ? new Date(prev.end_time).toISOString() : null,
+        },
+        after: null,
+        correlationId: (req.headers['x-correlation-id'] as string) || null,
+        requestId: (req as any).requestId || null,
+        idempotencyKey: `shift_deleted:${shiftId}`,
+      });
+    });
   } catch (err: any) {
     if (err?.code === '23503') {
       res.status(409).json({
@@ -5750,16 +5969,54 @@ app.post('/api/teams/:teamId/swaps', authenticate, enforceTenantIsolation, requi
   }
 
   const swapId = crypto.randomUUID();
+  let resolvedSwapBranch: string | null =
+    (inMemoryShiftsByTeam.get(teamId) || []).find((s) => s.id === shiftId)?.branch ?? null;
 
   try {
-    await withTenantPgClient(teamId, (client) =>
-      client.query(
+    await withTenantPgClient(teamId, async (client) => {
+      if (!resolvedSwapBranch) {
+        const sRes = await client.query(`SELECT branch FROM shifts WHERE id = $1 AND team_id = $2 LIMIT 1`, [shiftId, teamId]);
+        resolvedSwapBranch = sRes.rows[0]?.branch ?? null;
+      }
+      await client.query(
         `INSERT INTO shift_swaps (id, team_id, shift_id, requester_id, target_user_id, peer_status, status)
          VALUES ($1, $2, $3, $4, $5, $6, 'PENDING')`,
         [swapId, teamId, shiftId, req.user!.id, targetUserId || null, targetUserId ? 'PENDING_PEER' : 'ACCEPTED']
-      )
-    );
+      );
+      await recordAuditEvent(client, {
+        teamId,
+        eventType: 'SWAP_REQUESTED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId: req.user!.id,
+        actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+        actorRole: (req as any).orgScope?.role ?? req.user!.role,
+        subjectUserId: req.user!.id,
+        workplaceName: resolvedSwapBranch,
+        shiftId,
+        resourceType: 'shift_swap',
+        resourceId: swapId,
+        outcome: 'SUCCESS',
+        after: {
+          shiftId,
+          requesterId: req.user!.id,
+          targetUserId: targetUserId || null,
+          peerStatus: targetUserId ? 'PENDING_PEER' : 'ACCEPTED',
+          status: 'PENDING',
+        },
+        correlationId: (req.headers['x-correlation-id'] as string) || null,
+        requestId: (req as any).requestId || null,
+        idempotencyKey: `swap_requested:${swapId}`,
+      });
+    });
     await markUserWrite(req.user!.id);
+  } catch (err: any) {
+    if (!isInMemoryFallbackAllowed()) {
+      res.status(503).json({ error: 'Database unavailable.' });
+      return;
+    }
+  }
+
+  try {
     await notificationQueue.add('manager-swap-notification', {
       userId: req.user!.id,
       type: 'SWAP_REQUEST',
@@ -5796,13 +6053,49 @@ app.post('/api/teams/:teamId/swaps/:swapId/peer-respond', authenticate, enforceT
 
   if (decision === 'REJECT') {
     try {
-      await withTenantPgClient(teamId, (client) =>
-        client.query(
+      await withTenantPgClient(teamId, async (client) => {
+        const beforeRes = await client.query(
+          `SELECT sw.id, sw.shift_id, sw.requester_id, sw.target_user_id, sw.peer_status, sw.status, s.branch
+           FROM shift_swaps sw
+           LEFT JOIN shifts s ON s.id = sw.shift_id AND s.team_id = sw.team_id
+           WHERE sw.id = $1 AND sw.team_id = $2
+           FOR UPDATE OF sw`,
+          [swapId, teamId]
+        );
+        const prev = beforeRes.rows[0] || null;
+        await client.query(
           `UPDATE shift_swaps SET peer_status = 'DECLINED', status = 'REJECTED', updated_at = NOW() WHERE id = $1 AND team_id = $2`,
           [swapId, teamId]
-        )
-      );
-    } catch { }
+        );
+        if (prev) {
+          await recordAuditEvent(client, {
+            teamId,
+            eventType: 'SWAP_DECLINED',
+            visibility: 'PERSONAL_AND_ADMIN',
+            actorUserId: req.user!.id,
+            actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+            actorRole: (req as any).orgScope?.role ?? req.user!.role,
+            subjectUserId: prev.requester_id ?? req.user!.id,
+            workplaceName: prev.branch ?? null,
+            shiftId: prev.shift_id ?? shiftId ?? null,
+            resourceType: 'shift_swap',
+            resourceId: swapId,
+            outcome: 'DENIED',
+            before: { peerStatus: prev.peer_status, status: prev.status },
+            after: { peerStatus: 'DECLINED', status: 'REJECTED' },
+            metadata: { peerDecision: 'REJECT' },
+            correlationId: (req.headers['x-correlation-id'] as string) || null,
+            requestId: (req as any).requestId || null,
+            idempotencyKey: `swap_peer_declined:${swapId}`,
+          });
+        }
+      });
+    } catch {
+      if (!isInMemoryFallbackAllowed()) {
+        res.status(503).json({ error: 'Database unavailable.' });
+        return;
+      }
+    }
 
     res.json({
       success: true,
@@ -5820,10 +6113,21 @@ app.post('/api/teams/:teamId/swaps/:swapId/peer-respond', authenticate, enforceT
     const scope = await getMemberWorkplaceScope(teamId, req.user!.id);
     if (scope.dbUnavailable) { res.status(503).json({ error: 'Database unavailable while verifying organisation access.' }); return; }
     if (!scope.exists || scope.membershipStatus !== 'ACTIVE') { res.status(403).json({ error: 'Active organisation membership required.' }); return; }
-    const cachedBranch = (inMemoryShiftsByTeam.get(teamId) || []).find((s) => s.id === shiftId)?.branch;
-    if (!cachedBranch) { res.status(403).json({ error: 'Shift workplace scope could not be verified.' }); return; }
-    if (!isBranchAllowedForScope(cachedBranch, scope)) {
-      res.status(403).json({ error: `Workplace access denied for "${cachedBranch}".` });
+    let shiftBranch = (inMemoryShiftsByTeam.get(teamId) || []).find((s) => s.id === shiftId)?.branch;
+    if (!shiftBranch) {
+      try {
+        const bRes = await withTenantPgClient(teamId, (client) =>
+          client.query(`SELECT branch FROM shifts WHERE id = $1 AND team_id = $2 LIMIT 1`, [shiftId, teamId])
+        );
+        shiftBranch = bRes.rows[0]?.branch;
+      } catch {
+        res.status(503).json({ error: 'Database unavailable while verifying shift workplace scope.' });
+        return;
+      }
+    }
+    if (!shiftBranch) { res.status(403).json({ error: 'Shift workplace scope could not be verified.' }); return; }
+    if (!isBranchAllowedForScope(shiftBranch, scope)) {
+      res.status(403).json({ error: `Workplace access denied for "${shiftBranch}".` });
       return;
     }
   }
@@ -5880,13 +6184,51 @@ app.post('/api/teams/:teamId/swaps/:swapId/peer-respond', authenticate, enforceT
   if (hasHardConflict) {
     // Route conflict exception to Admin Pending Approvals
     try {
-      await withTenantPgClient(teamId, (client) =>
-        client.query(
+      await withTenantPgClient(teamId, async (client) => {
+        const beforeRes = await client.query(
+          `SELECT sw.id, sw.shift_id, sw.requester_id, sw.peer_status, sw.status, s.branch
+           FROM shift_swaps sw
+           LEFT JOIN shifts s ON s.id = sw.shift_id AND s.team_id = sw.team_id
+           WHERE sw.id = $1 AND sw.team_id = $2
+           FOR UPDATE OF sw`,
+          [swapId, teamId]
+        );
+        const prev = beforeRes.rows[0] || null;
+        await client.query(
           `UPDATE shift_swaps SET peer_status = 'ACCEPTED', requires_admin = TRUE, status = 'PENDING', updated_at = NOW() WHERE id = $1 AND team_id = $2`,
           [swapId, teamId]
-        )
-      );
-    } catch { }
+        );
+        if (prev) {
+          await recordAuditEvent(client, {
+            teamId,
+            eventType: 'SWAP_ACCEPTED',
+            visibility: 'PERSONAL_AND_ADMIN',
+            actorUserId: req.user!.id,
+            actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+            actorRole: (req as any).orgScope?.role ?? req.user!.role,
+            subjectUserId: prev.requester_id ?? req.user!.id,
+            workplaceName: prev.branch ?? null,
+            shiftId: prev.shift_id ?? shiftId ?? null,
+            resourceType: 'shift_swap',
+            resourceId: swapId,
+            outcome: 'PARTIAL',
+            reasonCode: 'REQUIRES_ADMIN_CONFLICT_REVIEW',
+            reasonText: conflictReason || null,
+            before: { peerStatus: prev.peer_status, status: prev.status },
+            after: { peerStatus: 'ACCEPTED', status: 'PENDING', requiresAdmin: true },
+            metadata: { autoApproved: false, requiresAdmin: true },
+            correlationId: (req.headers['x-correlation-id'] as string) || null,
+            requestId: (req as any).requestId || null,
+            idempotencyKey: `swap_peer_accepted_escalated:${swapId}`,
+          });
+        }
+      });
+    } catch {
+      if (!isInMemoryFallbackAllowed()) {
+        res.status(503).json({ error: 'Database unavailable.' });
+        return;
+      }
+    }
 
     res.json({
       success: true,
@@ -5903,14 +6245,25 @@ app.post('/api/teams/:teamId/swaps/:swapId/peer-respond', authenticate, enforceT
   // Mutually agreed & clean -> AUTO-APPROVE immediately + broadcast to Team & Admin!
   try {
     await withTenantPgClient(teamId, async (client) => {
+      const beforeRes = await client.query(
+        `SELECT sw.id, sw.shift_id, sw.requester_id, sw.peer_status, sw.status, s.branch, s.user_id as shift_user_id
+         FROM shift_swaps sw
+         LEFT JOIN shifts s ON s.id = sw.shift_id AND s.team_id = sw.team_id
+         WHERE sw.id = $1 AND sw.team_id = $2
+         FOR UPDATE OF sw`,
+        [swapId, teamId]
+      );
+      const prev = beforeRes.rows[0] || null;
+      const effectiveShiftId = shiftId || prev?.shift_id || null;
+
       await client.query(
         `UPDATE shift_swaps SET peer_status = 'ACCEPTED', auto_approved = TRUE, requires_admin = FALSE, status = 'APPROVED', updated_at = NOW() WHERE id = $1 AND team_id = $2`,
         [swapId, teamId]
       );
-      if (shiftId) {
+      if (effectiveShiftId) {
         await client.query(
           `UPDATE shifts SET user_id = $1, status = 'PUBLISHED', updated_at = NOW() WHERE id = $2 AND team_id = $3`,
-          [req.user!.id, shiftId, teamId]
+          [req.user!.id, effectiveShiftId, teamId]
         );
       }
       await client.query(
@@ -5923,11 +6276,61 @@ app.post('/api/teams/:teamId/swaps/:swapId/peer-respond', authenticate, enforceT
           JSON.stringify({
             message: `${acceptingName} accepted a peer shift swap (auto-confirmed, team notified).`,
             actor: acceptingName,
-            shiftId,
+            shiftId: effectiveShiftId,
           }),
         ]
       );
+      if (prev) {
+        await recordAuditEvent(client, {
+          teamId,
+          eventType: 'SWAP_ACCEPTED',
+          visibility: 'PERSONAL_AND_ADMIN',
+          actorUserId: req.user!.id,
+          actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+          actorRole: (req as any).orgScope?.role ?? req.user!.role,
+          subjectUserId: prev.requester_id ?? req.user!.id,
+          workplaceName: prev.branch ?? null,
+          shiftId: effectiveShiftId,
+          resourceType: 'shift_swap',
+          resourceId: swapId,
+          outcome: 'SUCCESS',
+          before: {
+            peerStatus: prev.peer_status,
+            status: prev.status,
+            assignedUserId: prev.shift_user_id ?? null,
+          },
+          after: {
+            peerStatus: 'ACCEPTED',
+            status: 'APPROVED',
+            assignedUserId: req.user!.id,
+            autoApproved: true,
+          },
+          metadata: {
+            autoApproved: true,
+            newAssigneeUserId: req.user!.id,
+          },
+          correlationId: (req.headers['x-correlation-id'] as string) || null,
+          requestId: (req as any).requestId || null,
+          idempotencyKey: `swap_peer_approved:${swapId}`,
+        });
+      }
     });
+  } catch (err: any) {
+    if (err?.httpStatus) {
+      res.status(err.httpStatus).json({ error: err.message });
+      return;
+    }
+    if (err?.code === '23514') {
+      res.status(403).json({ error: err.message });
+      return;
+    }
+    if (!isInMemoryFallbackAllowed()) {
+      res.status(503).json({ error: 'Database unavailable.' });
+      return;
+    }
+  }
+
+  try {
     await notificationQueue.add('team-swap-broadcast', {
       userId: req.user!.id,
       type: 'PEER_SWAP_COMPLETED',
@@ -5977,6 +6380,7 @@ app.post('/api/teams/:teamId/swaps/review', authenticate, enforceTenantIsolation
 
   const { shiftId, decision, targetStaffName, targetUserId } = parse.data;
   const teamId = req.params.teamId;
+  const actorScope = (req as any).orgScope as WorkplaceScope | undefined;
 
   let resolvedTarget: {
     assignedUserId?: string;
@@ -6038,6 +6442,23 @@ app.post('/api/teams/:teamId/swaps/review', authenticate, enforceTenantIsolation
 
   try {
     await withTenantPgClient(teamId, async (client) => {
+      const prevShiftRes = await client.query(
+        `SELECT id, user_id, branch, status FROM shifts WHERE id = $1 AND team_id = $2 FOR UPDATE`,
+        [shiftId, teamId]
+      );
+      const prevShift = prevShiftRes.rows[0] || null;
+      if (actorScope && prevShift?.branch && !isBranchAllowedForScope(prevShift.branch, actorScope as any)) {
+        throw Object.assign(new Error('Workplace access denied for this swap.'), { httpStatus: 403 });
+      }
+
+      const prevSwapRes = await client.query(
+        `SELECT id, requester_id, target_user_id, status FROM shift_swaps
+         WHERE shift_id = $1 AND team_id = $2
+         ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+        [shiftId, teamId]
+      );
+      const prevSwap = prevSwapRes.rows[0] || null;
+
       if (decision === 'APPROVE') {
         await client.query(
           `UPDATE shift_swaps SET status = 'APPROVED', target_user_id = COALESCE($4, target_user_id), reviewed_by = $1, updated_at = NOW() WHERE shift_id = $2 AND team_id = $3`,
@@ -6059,9 +6480,50 @@ app.post('/api/teams/:teamId/swaps/review', authenticate, enforceTenantIsolation
           [shiftId, teamId]
         );
       }
+
+      await recordAuditEvent(client, {
+        teamId,
+        eventType: decision === 'APPROVE' ? 'SWAP_ACCEPTED' : 'SWAP_DECLINED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId: req.user!.id,
+        actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+        actorRole: (req as any).orgScope?.role ?? req.user!.role,
+        subjectUserId: prevSwap?.requester_id ?? prevShift?.user_id ?? resolvedTarget.assignedUserId ?? null,
+        workplaceName: prevShift?.branch ?? null,
+        shiftId,
+        resourceType: 'shift_swap',
+        resourceId: prevSwap?.id ?? shiftId,
+        outcome: decision === 'APPROVE' ? 'SUCCESS' : 'DENIED',
+        reasonText: parse.data.reviewerNotes?.trim() || null,
+        before: {
+          swapStatus: prevSwap?.status ?? null,
+          assignedUserId: prevShift?.user_id ?? null,
+          shiftStatus: prevShift?.status ?? null,
+        },
+        after: {
+          swapStatus: decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+          assignedUserId:
+            decision === 'APPROVE'
+              ? (resolvedTarget.assignedUserId ?? prevShift?.user_id ?? null)
+              : (prevShift?.user_id ?? null),
+          shiftStatus: 'PUBLISHED',
+        },
+        metadata: {
+          reviewedByManager: true,
+          decision,
+          targetUserId: resolvedTarget.assignedUserId ?? null,
+        },
+        correlationId: (req.headers['x-correlation-id'] as string) || null,
+        requestId: (req as any).requestId || null,
+        idempotencyKey: prevSwap?.id ? `swap_review:${prevSwap.id}:${decision}` : null,
+      });
     });
     await markUserWrite(req.user!.id);
   } catch (err: any) {
+    if (err?.httpStatus) {
+      res.status(err.httpStatus).json({ error: err.message });
+      return;
+    }
     if (err?.code === '23514') {
       res.status(403).json({ error: err.message });
       return;
@@ -6138,14 +6600,48 @@ app.post('/api/teams/:teamId/disputes', authenticate, enforceTenantIsolation, re
   };
 
   try {
-    await withTenantPgClient(teamId, (client) =>
-      client.query(
+    await withTenantPgClient(teamId, async (client) => {
+      const shiftRes = await client.query(
+        `SELECT branch FROM shifts WHERE id = $1 AND team_id = $2 LIMIT 1`,
+        [parse.data.shiftId, teamId]
+      );
+      const shiftBranch = shiftRes.rows[0]?.branch ?? null;
+      await client.query(
         `INSERT INTO shift_disputes (id, team_id, shift_id, user_id, category, reason, status)
          VALUES ($1, $2, $3, $4, $5, $6, 'PENDING')`,
         [disputeId, teamId, parse.data.shiftId, req.user!.id, parse.data.category, parse.data.reason]
-      )
-    );
-  } catch { }
+      );
+      await recordAuditEvent(client, {
+        teamId,
+        eventType: 'DISPUTE_CREATED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId: req.user!.id,
+        actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+        actorRole: (req as any).orgScope?.role ?? req.user!.role,
+        subjectUserId: req.user!.id,
+        workplaceName: shiftBranch,
+        shiftId: parse.data.shiftId,
+        resourceType: 'shift_dispute',
+        resourceId: disputeId,
+        outcome: 'SUCCESS',
+        reasonCode: parse.data.category,
+        reasonText: parse.data.reason,
+        after: {
+          shiftId: parse.data.shiftId,
+          category: parse.data.category,
+          status: 'PENDING',
+        },
+        correlationId: (req.headers['x-correlation-id'] as string) || null,
+        requestId: (req as any).requestId || null,
+        idempotencyKey: `dispute_created:${disputeId}`,
+      });
+    });
+  } catch {
+    if (!isInMemoryFallbackAllowed()) {
+      res.status(503).json({ error: 'Database unavailable.' });
+      return;
+    }
+  }
 
   const existing = inMemoryDisputesByTeam.get(teamId) || [];
   inMemoryDisputesByTeam.set(teamId, [newDispute, ...existing]);
@@ -6170,15 +6666,60 @@ app.post('/api/teams/:teamId/disputes/:disputeId/review', authenticate, enforceT
   }
 
   const { teamId, disputeId } = req.params;
+  const actorScope = (req as any).orgScope as WorkplaceScope | undefined;
   try {
-    await withTenantPgClient(teamId, (client) =>
-      client.query(
+    await withTenantPgClient(teamId, async (client) => {
+      const beforeRes = await client.query(
+        `SELECT d.id, d.shift_id, d.user_id, d.category, d.status, d.admin_notes, s.branch
+         FROM shift_disputes d
+         LEFT JOIN shifts s ON s.id = d.shift_id AND s.team_id = d.team_id
+         WHERE d.id = $1 AND d.team_id = $2
+         FOR UPDATE OF d`,
+        [disputeId, teamId]
+      );
+      const prev = beforeRes.rows[0] || null;
+      if (prev && actorScope && prev.branch && !isBranchAllowedForScope(prev.branch, actorScope as any)) {
+        throw Object.assign(new Error('Workplace access denied for this dispute.'), { httpStatus: 403 });
+      }
+      await client.query(
         `UPDATE shift_disputes SET status = $1, admin_notes = $2, reviewed_by = $3, updated_at = NOW()
          WHERE id = $4 AND team_id = $5`,
         [parse.data.decision, parse.data.adminNotes || null, req.user!.id, disputeId, teamId]
-      )
-    );
-  } catch { }
+      );
+      if (prev) {
+        await recordAuditEvent(client, {
+          teamId,
+          eventType: 'DISPUTE_REVIEWED',
+          visibility: 'PERSONAL_AND_ADMIN',
+          actorUserId: req.user!.id,
+          actorMembershipId: (req as any).orgScope?.membershipId ?? null,
+          actorRole: (req as any).orgScope?.role ?? req.user!.role,
+          subjectUserId: prev.user_id ?? null,
+          workplaceName: prev.branch ?? null,
+          shiftId: prev.shift_id ?? null,
+          resourceType: 'shift_dispute',
+          resourceId: disputeId,
+          outcome: parse.data.decision === 'RESOLVED' ? 'SUCCESS' : 'DENIED',
+          reasonCode: prev.category ?? null,
+          reasonText: parse.data.adminNotes?.trim() || null,
+          before: { status: prev.status, adminNotes: prev.admin_notes ?? null },
+          after: { status: parse.data.decision, adminNotes: parse.data.adminNotes || null },
+          correlationId: (req.headers['x-correlation-id'] as string) || null,
+          requestId: (req as any).requestId || null,
+          idempotencyKey: `dispute_reviewed:${disputeId}:${parse.data.decision}`,
+        });
+      }
+    });
+  } catch (err: any) {
+    if (err?.httpStatus) {
+      res.status(err.httpStatus).json({ error: err.message });
+      return;
+    }
+    if (!isInMemoryFallbackAllowed()) {
+      res.status(503).json({ error: 'Database unavailable.' });
+      return;
+    }
+  }
 
   const existing = inMemoryDisputesByTeam.get(teamId) || [];
   inMemoryDisputesByTeam.set(
@@ -6680,15 +7221,16 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
   const allowInMemoryFallback = isInMemoryFallbackAllowed();
 
   // 1) Authoritative active membership verification (no JWT team shortcut).
-  let claimerMembership: { role: string; membershipStatus: string; assignedBranch: string | null; authorizedBranches: string[] | null } | null = null;
+  let claimerMembership: { membershipId?: string | null; role: string; membershipStatus: string; assignedBranch: string | null; authorizedBranches: string[] | null } | null = null;
   try {
     const dbMem = await primaryPool.query<{
+      membershipId: string;
       role: string;
       membershipStatus: string;
       assignedBranch: string | null;
       authorizedBranches: string[] | null;
     }>(
-      `SELECT role, membership_status as "membershipStatus", assigned_branch as "assignedBranch", authorized_branches as "authorizedBranches"
+      `SELECT id as "membershipId", role, membership_status as "membershipStatus", assigned_branch as "assignedBranch", authorized_branches as "authorizedBranches"
        FROM team_memberships WHERE user_id = $1 AND team_id = $2 LIMIT 1`,
       [userId, cleanTeamId]
     );
@@ -6971,6 +7513,32 @@ app.post('/api/me/shifts/:shiftId/claim', authenticate, async (req: Request, res
           }),
         ]
       );
+      await recordAuditEvent(client, {
+        teamId: cleanTeamId,
+        eventType: 'SHIFT_CLAIMED',
+        visibility: 'PERSONAL_AND_ADMIN',
+        actorUserId: userId,
+        actorMembershipId: claimerMembership?.membershipId ?? null,
+        actorRole: claimerMembership?.role ?? req.user!.role,
+        subjectUserId: userId,
+        subjectMembershipId: claimerMembership?.membershipId ?? null,
+        workplaceName: upd.rows[0].branch ?? null,
+        shiftId,
+        resourceType: 'shift',
+        resourceId: shiftId,
+        outcome: 'SUCCESS',
+        before: { status: 'OPEN', userId: null },
+        after: {
+          status: 'PUBLISHED',
+          userId,
+          startTime: new Date(upd.rows[0].startTime).toISOString(),
+          endTime: new Date(upd.rows[0].endTime).toISOString(),
+          branch: upd.rows[0].branch ?? null,
+        },
+        correlationId: (req.headers['x-correlation-id'] as string) || null,
+        requestId: (req as any).requestId || null,
+        idempotencyKey: `shift_claimed:${shiftId}:${userId}`,
+      });
       return {
         id: upd.rows[0].id,
         startTime: new Date(upd.rows[0].startTime).toISOString(),
@@ -8028,6 +8596,9 @@ async function startServer(): Promise<void> {
 
   app.listen(PORT, () => {
     console.log(`Rota Backend Server running on port ${PORT}`);
+    if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+      startAuditExportWorkerLoop(primaryPool);
+    }
   });
 }
 
