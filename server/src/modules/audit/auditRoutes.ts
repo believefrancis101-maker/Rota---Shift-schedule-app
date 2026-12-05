@@ -22,6 +22,14 @@ import {
   type AuditOutcome,
   type AuditQueryFilters,
 } from './auditService.js';
+import {
+  createAuditExportJob,
+  getAuditExportJob,
+  listAuditExportJobs,
+  readCompletedExportFile,
+  type AuditExportFilters,
+  type AuditExportScope,
+} from './auditExportService.js';
 
 export interface AuditRoutesDeps {
   authenticate: RequestHandler;
@@ -463,6 +471,161 @@ export function registerAuditRoutes(app: Express, deps: AuditRoutesDeps): void {
           );
         });
         res.json(result);
+      } catch (err) {
+        handleAuditRouteError(res, err);
+      }
+    }
+  );
+
+  // 6. POST /api/teams/:teamId/history-exports
+  //    Create an asynchronous audit history export job (CSV or PDF). Returns 202 Accepted.
+  app.post(
+    '/api/teams/:teamId/history-exports',
+    authenticate,
+    enforceTenantIsolation,
+    requireOrgAccess({
+      allowedRoles: ['OWNER', 'MANAGER'],
+      requiredPermissions: ['REPORTS.EXPORT'],
+    }),
+    requireActiveWorkspace,
+    async (req: Request, res: Response): Promise<void> => {
+      const teamId = req.params.teamId;
+      const actorUserId = req.user!.id;
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+
+      const format = typeof body.format === 'string' ? body.format : '';
+      const exportScope = (
+        typeof body.exportScope === 'string' && body.exportScope.trim()
+          ? body.exportScope.trim().toUpperCase()
+          : body.targetUserId
+            ? 'MEMBER_HISTORY'
+            : 'ADMIN_AUDIT'
+      ) as AuditExportScope;
+      const targetUserId =
+        typeof body.targetUserId === 'string' && body.targetUserId.trim() ? body.targetUserId.trim() : null;
+      const rawFilters =
+        body.filters && typeof body.filters === 'object' && !Array.isArray(body.filters)
+          ? (body.filters as AuditExportFilters)
+          : ({
+              from: body.from,
+              to: body.to,
+              preset: body.preset,
+              types: body.types,
+              workplaceId: body.workplaceId,
+              workplaceName: body.workplaceName,
+              shiftId: body.shiftId,
+              outcome: body.outcome,
+              subjectUserId: body.subjectUserId,
+              actorUserId: body.actorUserId,
+            } as AuditExportFilters);
+
+      const idempotencyKey =
+        typeof body.idempotencyKey === 'string'
+          ? body.idempotencyKey
+          : typeof req.headers['idempotency-key'] === 'string'
+            ? req.headers['idempotency-key']
+            : undefined;
+
+      try {
+        const result = await createAuditExportJob({
+          teamId,
+          actorUserId,
+          exportScope,
+          targetUserId,
+          format,
+          filters: rawFilters,
+          idempotencyKey,
+          correlationId: (req.headers['x-correlation-id'] as string) || null,
+          requestId: (req as any).requestId ?? null,
+        });
+        await markUserWrite(actorUserId).catch(() => {});
+        res.status(result.idempotentReplay ? 200 : 202).json({
+          exportJob: result.job,
+          idempotentReplay: result.idempotentReplay,
+        });
+      } catch (err) {
+        handleAuditRouteError(res, err);
+      }
+    }
+  );
+
+  // 7. GET /api/teams/:teamId/history-exports
+  //    List export history (Owner: all org exports; Manager: own requested exports only).
+  app.get(
+    '/api/teams/:teamId/history-exports',
+    authenticate,
+    enforceTenantIsolation,
+    requireOrgAccess({
+      allowedRoles: ['OWNER', 'MANAGER'],
+      requiredPermissions: ['REPORTS.EXPORT'],
+    }),
+    async (req: Request, res: Response): Promise<void> => {
+      const teamId = req.params.teamId;
+      const actorUserId = req.user!.id;
+
+      let limit: number | undefined;
+      if (typeof req.query.limit === 'string' && req.query.limit.trim()) {
+        const parsed = Number(req.query.limit);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+          res.status(400).json({ error: 'limit must be an integer between 1 and 100.', code: 'INVALID_LIMIT' });
+          return;
+        }
+        limit = parsed;
+      }
+
+      try {
+        const exportsList = await listAuditExportJobs(teamId, actorUserId, { limit });
+        res.json({ exports: exportsList });
+      } catch (err) {
+        handleAuditRouteError(res, err);
+      }
+    }
+  );
+
+  // 8. GET /api/teams/:teamId/history-exports/:exportId
+  //    Export job status and metadata (Owner or requesting Manager only).
+  app.get(
+    '/api/teams/:teamId/history-exports/:exportId',
+    authenticate,
+    enforceTenantIsolation,
+    requireOrgAccess({
+      allowedRoles: ['OWNER', 'MANAGER'],
+      requiredPermissions: ['REPORTS.EXPORT'],
+    }),
+    async (req: Request, res: Response): Promise<void> => {
+      const { teamId, exportId } = req.params;
+      const actorUserId = req.user!.id;
+      try {
+        const exportJob = await getAuditExportJob(teamId, exportId, actorUserId);
+        res.json({ exportJob });
+      } catch (err) {
+        handleAuditRouteError(res, err);
+      }
+    }
+  );
+
+  // 9. GET /api/teams/:teamId/history-exports/:exportId/download
+  //    Authenticated download of completed export file (CSV or PDF).
+  app.get(
+    '/api/teams/:teamId/history-exports/:exportId/download',
+    authenticate,
+    enforceTenantIsolation,
+    requireOrgAccess({
+      allowedRoles: ['OWNER', 'MANAGER'],
+      requiredPermissions: ['REPORTS.EXPORT'],
+    }),
+    async (req: Request, res: Response): Promise<void> => {
+      const { teamId, exportId } = req.params;
+      const actorUserId = req.user!.id;
+      try {
+        const artifact = await readCompletedExportFile(teamId, exportId, actorUserId);
+        const safeFileName = artifact.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.setHeader('Content-Type', artifact.contentType);
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Export-SHA256', artifact.fileSha256);
+        res.status(200).send(artifact.buffer);
       } catch (err) {
         handleAuditRouteError(res, err);
       }

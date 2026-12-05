@@ -508,6 +508,60 @@ export interface AuditEventsTable {
   corrects_event_id: string | null;
 }
 
+export interface AuditExportJobsTable {
+  id: string;
+  team_id: string;
+  requested_by_user_id: string;
+  requested_by_membership_id: string | null;
+  requested_by_role: string;
+  export_scope: 'ADMIN_AUDIT' | 'MEMBER_HISTORY';
+  target_user_id: string | null;
+  format: 'CSV' | 'PDF';
+  status: Generated<'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'EXPIRED'>;
+  filters_json: Generated<Record<string, any>>;
+  authorized_branches: string[] | null;
+  is_org_wide: Generated<boolean>;
+  correlation_id: string | null;
+  request_id: string | null;
+  idempotency_key: string | null;
+  attempts: Generated<number>;
+  max_attempts: Generated<number>;
+  next_attempt_at: Generated<Date>;
+  locked_at: Date | null;
+  locked_by: string | null;
+  started_at: Date | null;
+  completed_at: Date | null;
+  failed_at: Date | null;
+  expires_at: Date | null;
+  purged_at: Date | null;
+  row_count: number | null;
+  file_name: string | null;
+  content_type: string | null;
+  file_size_bytes: number | null;
+  file_sha256: string | null;
+  storage_path: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
+export interface AuditExportDispatchQueueTable {
+  id: string;
+  job_id: string;
+  team_id: string;
+  status: Generated<'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'EXPIRED'>;
+  attempts: Generated<number>;
+  max_attempts: Generated<number>;
+  next_attempt_at: Generated<Date>;
+  locked_at: Date | null;
+  locked_by: string | null;
+  expires_at: Date | null;
+  purged_at: Date | null;
+  created_at: Generated<Date>;
+  updated_at: TimestampCol;
+}
+
 export interface ActivityFeedTable {
   id: string;
   team_id: string;
@@ -606,6 +660,8 @@ export interface RotaDatabase {
   shift_swaps: ShiftSwapsTable;
   shift_disputes: ShiftDisputesTable;
   audit_events: AuditEventsTable;
+  audit_export_jobs: AuditExportJobsTable;
+  audit_export_dispatch_queue: AuditExportDispatchQueueTable;
   activity_feed: ActivityFeedTable;
   user_settings: UserSettingsTable;
   push_tokens: PushTokensTable;

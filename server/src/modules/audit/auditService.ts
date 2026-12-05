@@ -1,5 +1,7 @@
 import crypto from 'crypto';
 import type { PoolClient } from 'pg';
+import { sql, type Transaction } from 'kysely';
+import type { RotaDatabase } from '../../db/types.js';
 
 export type AuditOutcome = 'SUCCESS' | 'FAILURE' | 'DENIED' | 'PARTIAL' | 'INFO';
 export type AuditVisibility = 'PERSONAL_AND_ADMIN' | 'PERSONAL_ONLY' | 'ADMIN_ONLY';
@@ -24,6 +26,9 @@ export const AUDIT_VISIBILITIES: readonly AuditVisibility[] = [
  */
 export const AUDIT_EVENT_TYPES = [
   // §9.2 Member shift activity events
+  'SHIFT_CREATED',
+  'SHIFT_EDITED',
+  'SHIFT_DELETED',
   'SHIFT_ASSIGNED',
   'SHIFT_ASSIGNMENT_CHANGED',
   'SHIFT_UNASSIGNED',
@@ -43,6 +48,11 @@ export const AUDIT_EVENT_TYPES = [
   'TIME_OFF_REQUESTED',
   'REQUEST_APPROVED',
   'REQUEST_REJECTED',
+  'REQUEST_WITHDRAWN',
+  'REQUEST_CLARIFICATION_REQUESTED',
+  'TIME_OFF_CANCELLATION_REQUESTED',
+  'TIME_OFF_CANCELLATION_APPROVED',
+  'TIME_OFF_CANCELLATION_REJECTED',
   'SCHEDULE_CHANGED',
   // §9.3 Administrative audit events
   'INVITATION_CREATED',
@@ -62,8 +72,10 @@ export const AUDIT_EVENT_TYPES = [
   'MEMBER_SUSPENDED',
   'MEMBER_REINSTATED',
   'MEMBER_REMOVED',
+  'DISPUTE_CREATED',
   'DISPUTE_REVIEWED',
   'MEMBER_ACTIVITY_HISTORY_RETRIEVED',
+  'ACTIVITY_HISTORY_EXPORT_REQUESTED',
   'ACTIVITY_HISTORY_EXPORTED',
   // §9.4 PD-3.0-001 lifecycle & impact events
   'MEMBER_SUSPENSION_INITIATED',
@@ -248,7 +260,7 @@ export function sanitizeAuditPayload(
   return value;
 }
 
-function sanitizeJsonObject(
+export function sanitizeJsonObject(
   input: Record<string, unknown> | null | undefined
 ): Record<string, unknown> | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
@@ -390,6 +402,86 @@ export async function recordAuditEvent(
       [input.teamId, idempotencyKey]
     );
     if ((existing.rowCount ?? 0) === 1) {
+      if (String(existing.rows[0].event_type) !== eventType) {
+        throw new AuditServiceError(
+          409,
+          'AUDIT_IDEMPOTENCY_CONFLICT',
+          'Idempotency key was already used for a different audit event type.'
+        );
+      }
+      return { event: mapAuditRow(existing.rows[0]), idempotentReplay: true };
+    }
+  }
+
+  throw new AuditServiceError(500, 'AUDIT_WRITE_FAILED', 'Failed to persist immutable audit event.');
+}
+
+/**
+ * Append a canonical immutable audit event inside an existing Kysely tenant transaction.
+ * Shares exact validation, sanitization, and idempotency semantics with recordAuditEvent().
+ */
+export async function recordAuditEventInKysely(
+  trx: Transaction<RotaDatabase>,
+  input: RecordAuditEventInput
+): Promise<{ event: AuditEventRecord; idempotentReplay: boolean }> {
+  const eventType = String(input.eventType || '').trim();
+  if (!eventType || eventType.length > 80) {
+    throw new AuditServiceError(400, 'INVALID_EVENT_TYPE', 'Audit event_type is required.');
+  }
+
+  const visibility: AuditVisibility = input.visibility || 'ADMIN_ONLY';
+  if (!AUDIT_VISIBILITIES.includes(visibility)) {
+    throw new AuditServiceError(400, 'INVALID_VISIBILITY', 'Unsupported audit visibility.');
+  }
+
+  const outcome: AuditOutcome = input.outcome || 'SUCCESS';
+  if (!AUDIT_OUTCOMES.includes(outcome)) {
+    throw new AuditServiceError(400, 'INVALID_OUTCOME', 'Unsupported audit outcome.');
+  }
+
+  const idempotencyKey = input.idempotencyKey ? input.idempotencyKey.trim() || null : null;
+  const beforeJson = sanitizeJsonObject(input.before);
+  const afterJson = sanitizeJsonObject(input.after);
+  const metadataJson = sanitizeJsonObject(input.metadata) || {};
+  const eventId = crypto.randomUUID();
+
+  const inserted = await sql<any>`
+    INSERT INTO audit_events (
+      id, team_id, event_type, schema_version, visibility,
+      actor_user_id, actor_membership_id, actor_role,
+      subject_user_id, subject_membership_id,
+      workplace_id, workplace_name, shift_id,
+      resource_type, resource_id,
+      outcome, reason_code, reason_text,
+      before_json, after_json, metadata_json,
+      correlation_id, request_id, idempotency_key, corrects_event_id
+    )
+    VALUES (
+      ${eventId}, ${input.teamId}, ${eventType}, ${input.schemaVersion ?? 1}, ${visibility},
+      ${input.actorUserId ?? null}, ${input.actorMembershipId ?? null}, ${input.actorRole ?? null},
+      ${input.subjectUserId ?? null}, ${input.subjectMembershipId ?? null},
+      ${input.workplaceId ?? null}, ${input.workplaceName ? input.workplaceName.trim() : null}, ${input.shiftId ?? null},
+      ${input.resourceType ?? null}, ${input.resourceId ?? null},
+      ${outcome}, ${input.reasonCode ?? null}, ${input.reasonText ?? null},
+      ${beforeJson ? JSON.stringify(beforeJson) : null}::jsonb,
+      ${afterJson ? JSON.stringify(afterJson) : null}::jsonb,
+      ${JSON.stringify(metadataJson)}::jsonb,
+      ${input.correlationId ?? null}, ${input.requestId ?? null}, ${idempotencyKey}, ${input.correctsEventId ?? null}
+    )
+    ON CONFLICT (team_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+    DO NOTHING
+    RETURNING *
+  `.execute(trx);
+
+  if (inserted.rows.length === 1) {
+    return { event: mapAuditRow(inserted.rows[0]), idempotentReplay: false };
+  }
+
+  if (idempotencyKey) {
+    const existing = await sql<any>`
+      SELECT * FROM audit_events WHERE team_id = ${input.teamId} AND idempotency_key = ${idempotencyKey} LIMIT 1
+    `.execute(trx);
+    if (existing.rows.length === 1) {
       if (String(existing.rows[0].event_type) !== eventType) {
         throw new AuditServiceError(
           409,
@@ -731,4 +823,54 @@ export async function listAdminAuditEvents(
     filters,
     { personalProjection: false }
   );
+}
+
+/**
+ * Bounded full-range query for asynchronous audit history exports.
+ * Reuses identical tenant, visibility, date-range, and workplace-scope rules.
+ */
+export async function queryAuditEventsForExport(
+  client: PoolClient,
+  teamId: string,
+  visibilities: readonly AuditVisibility[],
+  filters: AuditQueryFilters,
+  maxRows = 5000
+): Promise<{
+  events: AuditEventRecord[];
+  truncated: boolean;
+  appliedRange: { from: string | null; to: string | null; preset: AuditDatePreset | null };
+}> {
+  const safeMax = Math.min(Math.max(Number(maxRows || 5000), 1), 10000);
+  const collected: AuditEventRecord[] = [];
+  let cursor: string | undefined = undefined;
+  let appliedRange: { from: string | null; to: string | null; preset: AuditDatePreset | null } = {
+    from: null,
+    to: null,
+    preset: null,
+  };
+  let truncated = false;
+
+  while (collected.length < safeMax) {
+    const remaining = safeMax - collected.length;
+    const pageLimit = Math.min(100, remaining);
+    const page = await queryAuditEvents(
+      client,
+      teamId,
+      visibilities,
+      { ...filters, cursor, limit: pageLimit },
+      { personalProjection: false }
+    );
+    appliedRange = page.appliedRange;
+    collected.push(...page.events);
+    if (!page.hasMore || !page.nextCursor) {
+      break;
+    }
+    if (collected.length >= safeMax) {
+      truncated = true;
+      break;
+    }
+    cursor = page.nextCursor;
+  }
+
+  return { events: collected, truncated, appliedRange };
 }
