@@ -44,14 +44,14 @@ Authoritative, verified engineering reference for AI agents working in `Rota`. K
 - **Tenant context:** Tenant tables enforce `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` keyed on `NULLIF(current_setting('app.current_tenant_id', true), '')`. Always use `withTenantTransaction` or `withTenantPgClient` from `server/src/config/db.ts` (transaction-local `set_config(..., true)`).
 - **Invitation lookup definer (`019`–`020`):** `resolve_pending_invite_by_token(TEXT)` and `find_pending_invites_by_email(TEXT)` are `SECURITY DEFINER` owned by `rota_invite_lookup_definer` (`NOLOGIN NOSUPERUSER NOBYPASSRLS`) with `SELECT` only on `team_invitations` and `teams`. On non-superuser `CREATEROLE` migration paths (PostgreSQL 16+), a superuser must run `REVOKE rota_invite_lookup_definer FROM <migration_runner> CASCADE;` immediately after migration `020` (see `SECURITY.md` §3.2).
 - **Known open gaps (`SECURITY.md` §3.3):**
-  - `team_memberships` and `membership_permission_grants` still lack DB-level `FORCE RLS` (filtered by `team_id` in queries; forward migration pending).
-  - `server/src/db/init.sql` still grants `DELETE` on `workplaces`, while migration `021` revokes `DELETE`/`TRUNCATE`; migrations remain authoritative.
+  - `team_memberships` and `membership_permission_grants` still lack DB-level `FORCE RLS` (filtered by `team_id` in queries; forward migration pending after cross-org auth/test refactor).
+  - `server/src/db/init.sql` `workplaces` grants are aligned with migration `021` (`SELECT, INSERT, UPDATE` only); migrations remain authoritative.
 
 ---
 
 ## 5. Database Migration Rules
 
-- **Forward-only & immutable:** Applied migrations in `server/src/db/migrations/` (`002` through `021` currently) must **never** be edited, deleted, or manually reversed. Fix defects with a new numbered forward migration (`022+`).
+- **Forward-only & immutable:** Applied migrations in `server/src/db/migrations/` (`002` through `022` currently) must **never** be edited, deleted, or manually reversed. Fix defects with a new numbered forward migration (`023+`).
 - **Runner:** `npm --prefix server run db:migrate` / `npm --prefix server run db:check` (`server/src/db/migrator.ts`, advisory-locked with SHA-256 checksums in `schema_migrations`).
 - **Never reset production or dev databases** without explicit approval. Never claim a migration is applied to a target environment unless verified.
 
@@ -68,10 +68,10 @@ Development DBs (`5432/rota_primary`, `5433/rota_replica`, `5434/rota_shard2`) a
 
 1. **Unit & contract suite (no DB, mocked Redis/BullMQ):**
    - `npm --prefix server test` (`server/vitest.config.ts`)
-2. **Core & disposable PostgreSQL 16 DB suites (25 projects):**
+2. **Core & disposable PostgreSQL 16 DB suites (26 projects):**
    - `npm --prefix server run test:db` (`server/vitest.db.config.ts`, sequential `--no-file-parallelism`)
    - Stable test DB (`server/.env.test`, `rota-postgres-test`): `127.0.0.1:5435/rota_test_local` as `rota_test_user` (`NOSUPERUSER NOBYPASSRLS`).
-   - Full-replay suites dynamically start/verify/teardown isolated `postgres:16-alpine` containers on `127.0.0.1:5436`–`5439` and `5441`–`5444` via `server/tests/support/disposable-suite-lifecycle.ts`.
+   - Full-replay suites dynamically start/verify/teardown isolated `postgres:16-alpine` containers on `127.0.0.1:5436`–`5439` and `5441`–`5445` via `server/tests/support/disposable-suite-lifecycle.ts`.
    - Run a single DB project: `cd server && npx vitest run --workspace vitest.db.config.ts --project <project-name>`
 3. **Standalone payments sandbox DB suite:**
    - `npm --prefix server run test:payments-db` (`server/vitest.payments.config.ts`)
@@ -105,7 +105,7 @@ Development DBs (`5432/rota_primary`, `5433/rota_replica`, `5434/rota_shard2`) a
   - *Implemented (`012`, `013`, `015`, `021` + `server/src/modules/workplaces/`):* canonical `workplaces`, `membership_workplaces` (`STAFF_PRIMARY`, `STAFF_AUTHORIZED`, `MANAGER_SCOPE`), Owner-only CRUD, deactivation-review workflow, and legacy reconciliation/quarantine API.
   - *Pending (`022+`):* `shifts.workplace_id`, workplace-scoped `weekly_staffing_requirements.workplace_id`, ID-based authorization cutover replacing legacy `assigned_branch` / `authorized_branches`, and legacy column deprecation.
 - **Not started / open items:**
-  - Stage 3.3 canonical append-only audit store (`docs/design/STAGE-3.0-MEMBER-MANAGEMENT-DESIGN-LOCK.md`).
+  - Stage 3.3 canonical append-only `audit_events` store (`022` + `server/src/modules/audit/`) is started; async `audit_outbox`, CSV/PDF history exports, and remaining domain-event emissions remain pending (`docs/design/STAGE-3.0-MEMBER-MANAGEMENT-DESIGN-LOCK.md`).
   - Stage 3.4 member suspension/reinstatement/removal lifecycle (`SUSPENDED`/`REMOVED`).
   - Availability approval coverage consistency: `requestRoutes.ts` currently passes `markNeedsCoverage = false` on availability approval (unlike absence reporting).
   - Payments Phase B (gated on Flutterwave USD sandbox evidence and `checkSeatCapacity`).

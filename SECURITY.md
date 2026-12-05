@@ -96,5 +96,5 @@ flowchart LR
 ### 3.3 Known follow-up gaps (verified 2026-12-04)
 
 - `team_memberships` and `membership_permission_grants` are **not** in the migration `005` RLS table list. Runtime queries currently filter by `team_id`, but these tenant-scoped tables lack DB-level fail-closed RLS (unlike `invitation_permission_grants`, `workplaces`, and `membership_workplaces`). Add RLS in a forward migration and verify `resolveOrgMembership()` still works under the required policy.
-- `init.sql` still grants `DELETE` on `workplaces`, while migration `021` revokes `DELETE`/`TRUNCATE`. A database built from the duplicated `init.sql` path can therefore drift from the migration path; migrations remain authoritative.
+- `init.sql` `workplaces` runtime grants have been aligned with migration `021` (`SELECT, INSERT, UPDATE` only; no `DELETE`/`TRUNCATE` for `rota_app`/`rota_app_user`). Migrations remain authoritative.
 - Stage 3.2 `membership_workplaces` relationships are stored, but authorization still reads legacy `assigned_branch` / `authorized_branches` text. Setting workplace relationships does not yet change access until the ID-based cutover lands.
